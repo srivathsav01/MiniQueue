@@ -9,7 +9,8 @@ import com.sri.miniqueue.utils.APIConstants;
 import lombok.RequiredArgsConstructor;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.*;
-
+import com.fasterxml.jackson.databind.JsonNode;
+import com.sri.miniqueue.exception.CustomException;
 import java.util.List;
 
 @RestController
@@ -48,10 +49,19 @@ public class QueueController {
         return ResponseBuilder.createSuccessData(messageService.consumeMessage(queueName, client.consumerId(instance)));
     }
 
-    // PATCH /api/v1/queues/{queueName}   { "lease_seconds": 15 }
+    // PATCH /api/v1/queues/{queueName}   { "lease_seconds": 15 }   or   { "lease_seconds": null } to reset
+    // Read as raw JSON so a missing field ("don't change it") differs from an explicit null ("reset").
     @PatchMapping("/{queueName}")
-    public Response<QueueResponse> updateQueue(@PathVariable String queueName, @RequestBody UpdateQueueRequest request) {
+    public Response<QueueResponse> updateQueue(@PathVariable String queueName, @RequestBody JsonNode body) {
+        if (!body.has("lease_seconds")) {
+            throw new CustomException("lease_seconds is required; send null to reset to the broker default");
+        }
+        JsonNode lease = body.get("lease_seconds");
+        if (!lease.isNull() && !lease.isInt()) {
+            throw new CustomException("lease_seconds must be a whole number of seconds, or null");
+        }
+        Integer leaseSeconds = lease.isNull() ? null : lease.intValue();
         return ResponseBuilder.createSuccessData(queueMapper.toResponse(
-                messageService.updateQueueLease(queueName, request.getLeaseSeconds())));
+                messageService.updateQueueLease(queueName, leaseSeconds)));
     }
 }

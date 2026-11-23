@@ -22,12 +22,6 @@ public interface MessageRepository extends JpaRepository<Message, UUID> {
     @Query(value = "SELECT m.* FROM message m WHERE m.queue_id = :queue_id AND m.status = :status ORDER BY m.published_at ASC LIMIT 1 FOR UPDATE SKIP LOCKED",nativeQuery = true )
     Optional<Message> claimNextPending(@Param("queue_id") UUID queue_id, @Param("status") String status);
 
-    @Query(value = "SELECT m.* FROM message m WHERE m.status = :status AND m.unacked_at < :cutoff ORDER BY m.unacked_at ASC LIMIT :limit FOR UPDATE SKIP LOCKED",nativeQuery = true)
-    List<Message> claimStuckMessages(@Param("status") String status, @Param("cutoff")LocalDateTime cutoff, @Param("limit") int limit);
-
-    @Query("SELECT m FROM Message m WHERE m.status = :status AND m.unackedAt < :cutoff")
-    List<Message> findStuckMessages(@Param("status") MessageStatus status, @Param("cutoff")LocalDateTime cutoff);
-
     @Query("SELECT m.queue.id as queueId, m.status as status, COUNT(m) as count " +
             "FROM Message m GROUP BY m.queue.id, m.status")
     List<MessageStatusCount> countByQueueAndStatus();
@@ -45,7 +39,14 @@ public interface MessageRepository extends JpaRepository<Message, UUID> {
     @Query("SELECT m FROM Message m WHERE m.id = :id")
     Optional<Message> findByIdForUpdate(@Param("id") UUID id);
 
-    @Query(value = "SELECT m.* FROM message m WHERE m.status = :status AND m.lease_expires_at < :now " +
-            "ORDER BY m.lease_expires_at ASC LIMIT :limit FOR UPDATE SKIP LOCKED", nativeQuery = true)
-    List<Message> claimExpiredLeases(@Param("status") String status, @Param("now") LocalDateTime now, @Param("limit") int limit);
+    // A NULL lease means the message was claimed by code that predates leases (for example the
+    // old instance during a rolling deploy). Fall back to the old rule: unacked_at + the default.
+    @Query(value = "SELECT m.* FROM message m WHERE m.status = :status " +
+            "AND COALESCE(m.lease_expires_at, m.unacked_at + make_interval(secs => :defaultLeaseSeconds)) < :now " +
+            "ORDER BY COALESCE(m.lease_expires_at, m.unacked_at) ASC LIMIT :limit FOR UPDATE SKIP LOCKED",
+            nativeQuery = true)
+    List<Message> claimExpiredLeases(@Param("status") String status,
+                                     @Param("now") LocalDateTime now,
+                                     @Param("limit") int limit,
+                                     @Param("defaultLeaseSeconds") int defaultLeaseSeconds);
 }

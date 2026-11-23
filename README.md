@@ -50,7 +50,7 @@ Producer (API key with publish:order.placed)
 ```
 PENDING ──── consumed ────▶ UNACKED ──── acked ────▶ ACKED
    ▲                            │
-   │                            ├── nack (requeue) or ack timeout ──▶ back to PENDING
+   │                            ├── nack (requeue) or lease expired ──▶ back to PENDING
    │                            │
    │                            └── nack (no requeue) or retries exceeded ──▶ DEAD
    │                                                                          │
@@ -161,7 +161,7 @@ Sign in with GitHub. Admins see everything; everyone else sees the same data wit
 
 **Queue breakdown:** per-queue counts with color-coded status columns. Click a queue to inspect its messages inline.
 
-**Dead letter queue:** dead messages with their last consumer, retry count and timestamp. Admins can replay a message back to `PENDING`.
+**Dead letter queue:** dead messages with their last consumer, retry count and timestamp. Admins can replay a message back to `PENDING`, which resets its retry count so it gets a full set of attempts again.
 
 **Live activity feed:** every broker event as it happens, through `/ws/monitor`. Capped at 50 events, with a connection indicator and automatic reconnect (a fresh ticket each time).
 
@@ -205,6 +205,10 @@ Everything lives under `/api/v1`, so a future v2 can change shapes without break
 
 A producer's retry after a lost response would otherwise store the message twice. With `Idempotency-Key: <key>`, the broker stores at most one message per key and publisher: the publish transaction starts with `INSERT ... ON CONFLICT DO NOTHING` on `(client_id, idempotency_key)`, so a concurrent duplicate waits for the first and then gets the original message ids with `"duplicate": true`. If the first publish fails, its claim rolls back with it. Reusing a key for a different topic or payload is a `409`. Keys are remembered for 24 hours. The Java SDK sends a fresh key per `publish` call and the same key on every retry; `publish(topic, payload, key)` lets a producer derive the key from the event itself, so even a re-send after a crash is stored once.
 
+### Why leases with heartbeats instead of one redelivery timeout
+
+One global timeout had two jobs: how long to wait for a crashed consumer (you want it short) and how long a healthy consumer may take (you want it long). Now each claim gets a lease (`lease_seconds`, per queue, default 600): consume sets `lease_expires_at`, a working consumer renews it with `POST /messages/{id}/heartbeat`, and the scheduler takes back messages whose lease ran out. A crashed consumer stops heartbeating, so with a 15-second lease its message is back within about 20 seconds instead of 10 minutes. A consumer that never heartbeats behaves exactly as before on a queue with the default lease; on a queue with a short lease, it must heartbeat or it will be redelivered while still working.
+
 ### Why WebSocket is used only for notification, not for claiming
 
 Marking a message `UNACKED` at push time looks simpler, but if the consumer crashes between receiving the push and starting work, the message sits in `UNACKED` with nobody holding it until the redelivery timeout. It would also duplicate the claim logic in a second code path.
@@ -245,7 +249,7 @@ Every path that changes a message's state locks the row before deciding anything
 | Redelivery scheduler | `FOR UPDATE SKIP LOCKED`, in batches | Two broker instances never redeliver the same message, and a message that is mid-ack is skipped, not overwritten |
 | Ack / nack / replay | `FOR UPDATE` (pessimistic write) | These target one message, so they *wait* for the lock and then check its real, current status |
 
-The lock is held only for the short claim transaction, never while the consumer works. After the claim, `UNACKED` with a `consumer_id` and an `unacked_at` timestamp acts as a lease: if it isn't acked before the timeout, the scheduler returns it to `PENDING`, and a late ack from the original consumer is rejected by the `consumer_id` check (fencing).
+The lock is held only for the short claim transaction, never while the consumer works. After the claim, the message is `UNACKED` with a `consumer_id` and a `lease_expires_at`: that is the lease. A working consumer renews it with a heartbeat; once it runs out, the scheduler (every 5 seconds) returns the message to `PENDING`, and a late heartbeat or ack from the original consumer is rejected by the `consumer_id` check (fencing). Heartbeat, ack and the scheduler all lock the row, so a renewal and a reclaim can never both happen.
 
 The same look-then-act race existed when creating topics and queues; there, a `UNIQUE` constraint is the fix, and a duplicate gets `409`.
 
@@ -282,17 +286,19 @@ All REST endpoints are versioned under `/api/v1`. Programs send `Authorization: 
 | Method | Path | Body | Needs | Purpose |
 |---|---|---|---|---|
 | `POST` | `/api/v1/topics/{topic}/messages` | `{ "payload": "{\"orderId\": 42}" }` | `publish:{topic}` | Publish to every queue bound to the topic. Optional `Idempotency-Key` header: a repeat returns the original `message_ids` with `"duplicate": true` |
-| `POST` | `/api/v1/queues/{queue}/consume` | | `consume:{queue}` | Claim the oldest pending message: `200` with it, or `204` if none |
+| `POST` | `/api/v1/queues/{queue}/consume` | | `consume:{queue}` | Claim the oldest pending message: `200` with it and its `lease_seconds`, or `204` if none |
 | `POST` | `/api/v1/messages/{id}/ack` | | the consumer holding it | Mark processed |
 | `POST` | `/api/v1/messages/{id}/nack` | `{ "requeue": true }` (optional) | the consumer holding it | Reject: `true` (default) retries, `false` moves it to the DLQ |
+| `POST` | `/api/v1/messages/{id}/heartbeat` | | the consumer holding it | "Still working": renews the lease for the queue's full length; returns `lease_seconds`. 409 once the message is no longer yours |
 | `POST` | `/api/v1/topics` | `{ "name": "order.placed" }` | `admin` | Create a topic |
 | `POST` | `/api/v1/queues` | `{ "name": "email-queue", "topic_name": "order.placed" }` | `admin` | Create a queue bound to a topic |
+| `PATCH` | `/api/v1/queues/{queue}` | `{ "lease_seconds": 15 }` (`null` resets) | `admin` | Lease length for this queue, 5 to 43200 seconds. The field is required |
 | `GET` | `/api/v1/topics`, `/api/v1/queues` | | `view` | List topics / queues |
 | `GET` | `/api/v1/queues/{queue}/messages` | | `view` | Messages in a queue |
 | `GET` | `/api/v1/dashboard/overview`, `/queues`, `/dlq` | | `view` | Counts by status, per queue, and dead messages |
 | `POST` | `/api/v1/dashboard/dlq/{id}/replay` | | `admin` | Move a dead message back to `PENDING` |
 
-The optional `MiniQueue-Instance: <id>` header on consume, ack and nack tells replicas that share one key apart. Topic and queue names are lowercased and must be 1 to 100 characters from `a-z`, `0-9`, `.`, `_` and `-`. Payloads are limited to 256 KB by default (`miniqueue.limits.max-payload-bytes`).
+The optional `MiniQueue-Instance: <id>` header on consume, ack , nack and heartbeat tells replicas that share one key apart. Topic and queue names are lowercased and must be 1 to 100 characters from `a-z`, `0-9`, `.`, `_` and `-`. Payloads are limited to 256 KB by default (`miniqueue.limits.max-payload-bytes`).
 
 ### Clients (API keys)
 
@@ -480,6 +486,7 @@ cd ui && npm run build      # type-checks and builds the dashboard
 | SDK `MiniQueueClientTest`, `RetryPolicyTest`, `MiniQueueConsumerTest` | HTTP contract, error mapping, retry backoff, the polling consumer |
 | Starter `MiniQueueAutoConfigurationTest` | `@MiniQueueListener` discovery, ack/nack, startup failures, instance ids |
 | `IdempotentPublishIntegrationTest` | 10 concurrent retries with one key store exactly one message; a reused key with a different payload is a 409; a failed publish frees its key |
+| `LeaseIntegrationTest` | Lease length per queue, expired leases reclaimed (including rows from before leases), heartbeats renew and rescue, a stalled consumer is fenced, the scheduler skips a row a heartbeat holds, wake-ups, PATCH rules |
 
 ### Against a running broker
 

@@ -22,4 +22,7 @@ public class QueueResponse {
     @JsonProperty("lease_seconds")
     private Integer leaseSeconds;
 
+    /** The lease consumers actually get: lease_seconds, or the broker default when that is null. */
+    @JsonProperty("effective_lease_seconds")
+    private int effectiveLeaseSeconds;
 }

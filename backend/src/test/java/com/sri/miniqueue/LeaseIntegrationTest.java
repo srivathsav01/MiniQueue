@@ -36,12 +36,28 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+import com.sri.miniqueue.event.NewMessageEvent;
+import org.springframework.test.context.event.ApplicationEvents;
+import org.springframework.test.context.event.RecordApplicationEvents;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
+
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+
+import static org.springframework.http.MediaType.APPLICATION_JSON;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
+
 @SpringBootTest(properties = {
         // Park the background scheduler so it can't race the tests. Each test runs it by hand.
         "miniqueue.redelivery.fixed-delay-ms=3600000"
 })
 @AutoConfigureMockMvc
 @Testcontainers
+@RecordApplicationEvents
 class LeaseIntegrationTest {
 
     private static final String INSTANCE = "MiniQueue-Instance";
@@ -67,6 +83,12 @@ class LeaseIntegrationTest {
 
     @Autowired
     private ObjectMapper json;
+
+    @Autowired
+    private PlatformTransactionManager txManager;
+
+    @Autowired
+    private ApplicationEvents events;
 
     private String suffix;
     private String topic;
@@ -97,6 +119,13 @@ class LeaseIntegrationTest {
         Message msg = reload(id);
         msg.setLeaseExpiresAt(LocalDateTime.now().minusSeconds(1));
         messageRepository.save(msg);
+    }
+
+    /** How many "a message is available" wake-ups were published for this message. */
+    private long wakeUpsFor(UUID id) {
+        return events.stream(NewMessageEvent.class)
+                .filter(e -> id.equals(e.getMessage().getMessageId()))
+                .count();
     }
 
     // ---------- consume ----------
@@ -234,15 +263,16 @@ class LeaseIntegrationTest {
     // ---------- replay ----------
 
     @Test
-    void replayClearsTheOldLease() {
+    void replayClearsTheOldLeaseAndResetsTheRetryCount() {
         UUID id = publishAndConsume("worker").getMessageId();
-        messageService.nackMessage(id, "worker", false); // straight to DEAD
+        messageService.nackMessage(id, "worker", false); // straight to DEAD, retry_count 1
 
         messageService.replayMessage(id);
 
         Message msg = reload(id);
         assertEquals(MessageStatus.PENDING, msg.getStatus());
         assertNull(msg.getLeaseExpiresAt());
+        assertEquals(0, msg.getRetryCount(), "a replay gets a full set of attempts again");
     }
 
     // ---------- over HTTP: security rule, instance header, JSON shape ----------
@@ -277,5 +307,162 @@ class LeaseIntegrationTest {
         // No credentials at all
         mvc.perform(post("/api/v1/messages/" + id + "/heartbeat"))
                 .andExpect(status().isUnauthorized());
+    }
+
+    // ---------- rows claimed before leases existed (rolling deploy) ----------
+
+    @Test
+    void anUnackedMessageWithoutALeaseFallsBackToTheDefaultTimeout() {
+        UUID id = publishAndConsume("old-instance").getMessageId();
+        Message msg = reload(id);
+        msg.setLeaseExpiresAt(null); // what pre-lease code writes
+        msg.setUnackedAt(LocalDateTime.now().minusMinutes(11));
+        messageRepository.save(msg);
+
+        scheduler.redeliverExpiredLeases();
+
+        assertEquals(MessageStatus.PENDING, reload(id).getStatus());
+    }
+
+    @Test
+    void anUnackedMessageWithoutALeaseIsKeptWithinTheDefaultTimeout() {
+        UUID id = publishAndConsume("old-instance").getMessageId();
+        Message msg = reload(id);
+        msg.setLeaseExpiresAt(null);
+        msg.setUnackedAt(LocalDateTime.now().minusMinutes(9));
+        messageRepository.save(msg);
+
+        scheduler.redeliverExpiredLeases();
+
+        assertEquals(MessageStatus.UNACKED, reload(id).getStatus());
+    }
+
+    // ---------- leaving UNACKED always drops the lease ----------
+
+    @Test
+    void anExpiredLeaseOnTheLastAttemptGoesToTheDlqWithoutALease() {
+        UUID id = publishAndConsume("worker").getMessageId();
+        Message msg = reload(id);
+        msg.setRetryCount(2); // max-retries is 3, so this expiry uses up the last attempt
+        msg.setLeaseExpiresAt(LocalDateTime.now().minusSeconds(1));
+        messageRepository.save(msg);
+
+        scheduler.redeliverExpiredLeases();
+
+        Message dead = reload(id);
+        assertEquals(MessageStatus.DEAD, dead.getStatus());
+        assertEquals(3, dead.getRetryCount());
+        assertNull(dead.getLeaseExpiresAt());
+        assertEquals("worker", dead.getConsumerId(), "the DLQ still shows who held it last");
+    }
+
+    @Test
+    void ackAndDeadLetteringClearTheLease() {
+        UUID acked = publishAndConsume("worker").getMessageId();
+        messageService.ackMessage(acked, "worker");
+        assertNull(reload(acked).getLeaseExpiresAt());
+
+        UUID dead = publishAndConsume("worker").getMessageId();
+        messageService.nackMessage(dead, "worker", false);
+        assertNull(reload(dead).getLeaseExpiresAt());
+    }
+
+    // ---------- the race: heartbeat holds the row while the scheduler runs ----------
+
+    @Test
+    void theSchedulerSkipsAMessageWhileAHeartbeatHoldsItsRow() throws Exception {
+        messageService.updateQueueLease(queue, 5);
+        UUID id = publishAndConsume("worker").getMessageId();
+        expireLease(id);
+
+        CountDownLatch locked = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        ExecutorService holder = Executors.newSingleThreadExecutor();
+        try {
+            Future<?> heartbeatTx = holder.submit(() -> new TransactionTemplate(txManager).executeWithoutResult(s -> {
+                messageRepository.findByIdForUpdate(id).orElseThrow(); // the lock heartbeat() takes
+                locked.countDown();
+                try {
+                    release.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }));
+            assertTrue(locked.await(10, TimeUnit.SECONDS));
+
+            scheduler.redeliverExpiredLeases(); // SKIP LOCKED: must neither wait nor take it
+
+            assertEquals(MessageStatus.UNACKED, reload(id).getStatus());
+            release.countDown();
+            heartbeatTx.get(10, TimeUnit.SECONDS);
+        } finally {
+            release.countDown();
+            holder.shutdownNow();
+        }
+
+        // Once the lock is gone, the still-expired lease is taken back on the next run
+        scheduler.redeliverExpiredLeases();
+        assertEquals(MessageStatus.PENDING, reload(id).getStatus());
+    }
+
+    // ---------- wake-ups ----------
+
+    @Test
+    void everyReturnToPendingWakesAConsumerAndDeadLetteringDoesNot() {
+        messageService.updateQueueLease(queue, 5);
+        UUID id = publishAndConsume("worker").getMessageId();
+
+        expireLease(id);
+        events.clear();
+        scheduler.redeliverExpiredLeases();                   // retry_count 1
+        assertEquals(1, wakeUpsFor(id), "redelivery");
+
+        messageService.consumeMessage(queue, "worker");
+        events.clear();
+        messageService.nackMessage(id, "worker", true);       // retry_count 2
+        assertEquals(1, wakeUpsFor(id), "nack with requeue");
+
+        messageService.consumeMessage(queue, "worker");
+        events.clear();
+        messageService.nackMessage(id, "worker", false);      // DEAD
+        assertEquals(0, wakeUpsFor(id), "dead-lettering wakes nobody");
+
+        events.clear();
+        messageService.replayMessage(id);
+        assertEquals(1, wakeUpsFor(id), "replay");
+    }
+
+    // ---------- PATCH over HTTP ----------
+
+    @Test
+    void onlyAnAdminCanChangeTheLeaseAndTheFieldIsRequired() throws Exception {
+        String admin = clientService.createClient("admin-" + suffix, List.of("admin")).getApiKey();
+        String worker = clientService.createClient("worker-" + suffix, List.of("consume:" + queue)).getApiKey();
+        String url = "/api/v1/queues/" + queue;
+
+        mvc.perform(patch(url).header(AUTHORIZATION, "Bearer " + admin)
+                        .contentType(APPLICATION_JSON).content("{\"lease_seconds\": 15}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.response_body.lease_seconds").value(15))
+                .andExpect(jsonPath("$.response_body.effective_lease_seconds").value(15));
+
+        mvc.perform(patch(url).header(AUTHORIZATION, "Bearer " + worker)
+                        .contentType(APPLICATION_JSON).content("{\"lease_seconds\": 30}"))
+                .andExpect(status().isForbidden());
+
+        mvc.perform(patch(url).header(AUTHORIZATION, "Bearer " + admin)
+                        .contentType(APPLICATION_JSON).content("{}"))
+                .andExpect(status().isBadRequest());
+
+        mvc.perform(patch(url).header(AUTHORIZATION, "Bearer " + admin)
+                        .contentType(APPLICATION_JSON).content("{\"lease_seconds\": \"15\"}"))
+                .andExpect(status().isBadRequest());
+
+        assertEquals(15, publishAndConsume("worker").getLeaseSeconds(), "rejected PATCHes changed nothing");
+
+        mvc.perform(patch(url).header(AUTHORIZATION, "Bearer " + admin)
+                        .contentType(APPLICATION_JSON).content("{\"lease_seconds\": null}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.response_body.effective_lease_seconds").value(600));
     }
 }

@@ -68,11 +68,11 @@ public class MessageServiceImpl implements MessageService {
     // Printable and header-safe: UUIDs, order ids ("order-42"), "invoice:2026:17"...
     private static final Pattern IDEMPOTENCY_KEY = Pattern.compile("[A-Za-z0-9._:-]{1,200}");
 
-    @Value("${miniqueue.lease.default-seconds}")
+    @Value("${miniqueue.lease.default-seconds:600}")
     private int defaultLeaseSeconds;
 
-    @Value("${miniqueue.lease.max-seconds}")
-    private int maxLeaseSeconds;
+    /** Must match the CHECK constraint in V8__leases.sql. Not configurable, so the two can't disagree. */
+    public static final int MAX_LEASE_SECONDS = 43_200;
 
     private int leaseSecondsFor(Queue queue) {
         return queue.getLeaseSeconds() != null ? queue.getLeaseSeconds() : defaultLeaseSeconds;
@@ -253,6 +253,7 @@ public class MessageServiceImpl implements MessageService {
         }
         Message msg = message.get();
         msg.setStatus(MessageStatus.ACKED);
+        msg.setLeaseExpiresAt(null);
         this.messageRepository.save(msg);
         eventPublisher.publishEvent(new BrokerActivityEvent(BrokerEventType.ACKED,msg.getQueue().getName(),"Message "+msg.getId()+" acked by "+ consumerId,LocalDateTime.now()));
         brokerMetrics.incrementAcked();
@@ -300,6 +301,7 @@ public class MessageServiceImpl implements MessageService {
         }
         else {
             msg.setStatus(MessageStatus.DEAD);
+            msg.setLeaseExpiresAt(null);
             int current = msg.getRetryCount() != null ? msg.getRetryCount() : 0;
             msg.setRetryCount(current + 1);
             this.messageRepository.save(msg);
@@ -327,10 +329,12 @@ public class MessageServiceImpl implements MessageService {
         msg.setConsumerId(null);
         msg.setUnackedAt(null);
         msg.setLeaseExpiresAt(null);
+        // A replay is an operator's decision, usually after fixing the cause: give it a full
+        // set of attempts again, like SQS redrive does
+        msg.setRetryCount(0);
         messageRepository.save(msg);
         eventPublisher.publishEvent(new BrokerActivityEvent(BrokerEventType.REPLAYED, msg.getQueue().getName(),
                 "Message " + msg.getId() + " replayed from DLQ", LocalDateTime.now()));
-        brokerMetrics.incrementRedelivered();
         notifyAvailable(msg);
         return "Reset Message " + messageId + " to PENDING";
     }
@@ -354,12 +358,13 @@ public class MessageServiceImpl implements MessageService {
 
     @Override
     @Transactional(rollbackFor = CustomException.class)
-    public Queue updateQueueLease(String queueName, Integer leaseSeconds) throws CustomException {
-        Queue queue = this.queueRepository.findByName(queueName.toLowerCase())
-                .orElseThrow(() -> new ResourceNotFoundException("No Queue found with the name " + queueName));
-        if (leaseSeconds != null && (leaseSeconds < 5 || leaseSeconds > maxLeaseSeconds)) {
-            throw new CustomException("lease_seconds must be between 5 and " + maxLeaseSeconds);
+    public Queue updateQueueLease(String rawQueueName, Integer leaseSeconds) throws CustomException {
+        String queueName = Names.normalize(rawQueueName, "Queue");
+        if (leaseSeconds != null && (leaseSeconds < 5 || leaseSeconds > MAX_LEASE_SECONDS)) {
+            throw new CustomException("lease_seconds must be between 5 and " + MAX_LEASE_SECONDS);
         }
+        Queue queue = this.queueRepository.findByName(queueName)
+                .orElseThrow(() -> new ResourceNotFoundException("No Queue found with the name " + queueName));
         queue.setLeaseSeconds(leaseSeconds);
         return this.queueRepository.save(queue);
     }

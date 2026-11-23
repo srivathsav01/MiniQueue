@@ -3,9 +3,11 @@ server:
 
 miniqueue:
   redelivery:
-    timeout-minutes: 1
-    fixed-delay-ms: 60000
+    fixed-delay-ms: 5000
     max-retries: 3
+    batch-size: 100
+  lease:
+    default-seconds: 600
 spring:
   application:
     name: miniqueue
