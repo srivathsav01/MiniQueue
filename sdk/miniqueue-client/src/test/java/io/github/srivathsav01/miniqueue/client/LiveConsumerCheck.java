@@ -59,11 +59,12 @@ public class LiveConsumerCheck {
                 .start()) {
 
             // Wait for the normal messages, then give the poison message time to exhaust its retries.
+            // The broker waits between attempts (about 1s, then 2s), so this takes a few seconds.
             long deadline = System.currentTimeMillis() + 30_000;
             while (handled.size() < NORMAL_MESSAGES && System.currentTimeMillis() < deadline) {
                 Thread.sleep(100);
             }
-            Thread.sleep(3_000);
+            Thread.sleep(6_000);
         }
 
         int poisonSeen = poisonAttempts.get();

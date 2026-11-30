@@ -40,6 +40,10 @@ public class Message {
     @Column
     private LocalDateTime leaseExpiresAt;
 
+    /** A nacked message can't be consumed before this time (retry backoff). Null: right away. */
+    @Column
+    private LocalDateTime availableAt;
+
     @ManyToOne()
     @JoinColumn(name="queue_id", referencedColumnName ="id", nullable = false)
     private Queue queue;

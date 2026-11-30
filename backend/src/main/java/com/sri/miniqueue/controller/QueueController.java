@@ -11,7 +11,10 @@ import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.*;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.sri.miniqueue.exception.CustomException;
+
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 @RestController
 @RequiredArgsConstructor
@@ -49,19 +52,24 @@ public class QueueController {
         return ResponseBuilder.createSuccessData(messageService.consumeMessage(queueName, client.consumerId(instance)));
     }
 
-    // PATCH /api/v1/queues/{queueName}   { "lease_seconds": 15 }   or   { "lease_seconds": null } to reset
-    // Read as raw JSON so a missing field ("don't change it") differs from an explicit null ("reset").
+    // PATCH /api/v1/queues/{queueName}   { "lease_seconds": 15, "max_retries": 5 }
+    // Only the fields sent change; null resets one to the broker default. Read as raw JSON so a
+    // missing field ("don't change it") differs from an explicit null ("reset").
     @PatchMapping("/{queueName}")
     public Response<QueueResponse> updateQueue(@PathVariable String queueName, @RequestBody JsonNode body) {
-        if (!body.has("lease_seconds")) {
-            throw new CustomException("lease_seconds is required; send null to reset to the broker default");
+        if (!body.isObject()) {
+            throw new CustomException("The body must be a JSON object, e.g. { \"max_retries\": 5 }");
         }
-        JsonNode lease = body.get("lease_seconds");
-        if (!lease.isNull() && !lease.isInt()) {
-            throw new CustomException("lease_seconds must be a whole number of seconds, or null");
-        }
-        Integer leaseSeconds = lease.isNull() ? null : lease.intValue();
+        Map<String, Integer> settings = new LinkedHashMap<>(); // allows null values: null means reset
+        body.fields().forEachRemaining(field -> {
+            JsonNode value = field.getValue();
+            if (!value.isNull() && !value.isInt()) {
+                throw new CustomException(field.getKey() + " must be a whole number, or null");
+            }
+            settings.put(field.getKey(), value.isNull() ? null : value.intValue());
+        });
+        // The service rejects unknown fields and out-of-range values, and an empty body
         return ResponseBuilder.createSuccessData(queueMapper.toResponse(
-                messageService.updateQueueLease(queueName, leaseSeconds)));
+                messageService.updateQueue(queueName, settings)));
     }
 }

@@ -170,11 +170,14 @@ Heartbeats keep a message alive as long as the process is alive, so a handler st
 
 Turn heartbeats off (`.heartbeat(false)` or `miniqueue.client.consumer.heartbeat.enabled=false`) only if every handler finishes well within its queue's lease.
 
-An admin sets a queue's lease, from 5 to 43200 seconds, or `null` for the broker default:
+An admin sets a queue's lease, from 5 to 43200 seconds, and how many failed attempts its messages get before the dead-letter queue, from 1 to 100. `null` goes back to the broker default:
 
 ```java
 int lease = adminClient.updateQueueLease("email-queue", 30);
+int attempts = adminClient.updateQueueMaxRetries("payments", 1);
 ```
+
+After a failed attempt (your handler threw, so the message was nacked) the broker waits before offering the message again: about 1s, then 2s, 4s, up to 60s. Messages behind it are not held up meanwhile.
 
 ## Identity and instances
 

@@ -12,8 +12,11 @@ app:
 miniqueue:
   redelivery:
     fixed-delay-ms: ${MINIQUEUE_REDELIVERY_FIXEDDELAYMS:5000}
-    max-retries: 3
+    max-retries: 3 # failed attempts before the DLQ; a queue can set its own (PATCH max_retries)
     batch-size: 100
+    # Wait after a nack: 1s, 2s, 4s... up to 60s, with jitter. 0s: retry right away.
+    backoff-initial: ${MINIQUEUE_REDELIVERY_BACKOFFINITIAL:1s}
+    backoff-max: ${MINIQUEUE_REDELIVERY_BACKOFFMAX:60s}
   lease:
     default-seconds: ${MINIQUEUE_LEASE_DEFAULTSECONDS:600} # 10 minutes: unchanged for consumers that don't heartbeat
   limits:

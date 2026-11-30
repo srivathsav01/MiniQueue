@@ -25,6 +25,10 @@ public class Queue {
     @Column
     private Integer leaseSeconds;
 
+    /** Failed attempts before a message goes to the DLQ. Null means miniqueue.redelivery.max-retries. */
+    @Column
+    private Integer maxRetries;
+
     @ManyToOne()
     @JoinColumn(name="topic_id", referencedColumnName ="id")
     private Topic topic;

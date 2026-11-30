@@ -227,21 +227,41 @@ public final class MiniQueueClient {
      * @throws MiniQueueException.NotFound   if the queue does not exist
      */
     public int updateQueueLease(String queue, Integer leaseSeconds) {
+        return patchQueue(queue, "lease_seconds", leaseSeconds);
+    }
+
+    /**
+     * Sets how many failed attempts a message of this queue gets before it goes to the
+     * dead-letter queue. Every nack with requeue, and every lease that runs out, is a failed
+     * attempt. Needs an {@code admin} key.
+     *
+     * @param maxRetries 1 to 100, or {@code null} to go back to the broker's default
+     * @return the limit that now applies to this queue
+     * @throws MiniQueueException.BadRequest if the value is out of range
+     * @throws MiniQueueException.Forbidden  if this key is not an admin key
+     * @throws MiniQueueException.NotFound   if the queue does not exist
+     */
+    public int updateQueueMaxRetries(String queue, Integer maxRetries) {
+        return patchQueue(queue, "max_retries", maxRetries);
+    }
+
+    /** Changes one queue setting and returns the value now in effect for it. */
+    private int patchQueue(String queue, String setting, Integer value) {
         requireText(queue, "queue");
 
         Map<String, Object> body = new LinkedHashMap<>();
-        body.put("lease_seconds", leaseSeconds); // an explicit null resets, so the key is always sent
+        body.put(setting, value); // an explicit null resets, so the key is always sent
         HttpRequest request = newRequest(API + "/queues/" + pathSegment(queue))
                 .header("Content-Type", "application/json")
                 .method("PATCH", HttpRequest.BodyPublishers.ofString(toJson(body), StandardCharsets.UTF_8))
                 .build();
         JsonNode queueNode = readTree(send(request)).path("response_body");
-        JsonNode effective = queueNode.path("effective_lease_seconds");
+        JsonNode effective = queueNode.path("effective_" + setting);
         if (effective.isInt()) {
             return effective.intValue();
         }
-        // Brokers without effective_lease_seconds: echo the value that was set
-        return queueNode.path("lease_seconds").asInt(leaseSeconds == null ? 0 : leaseSeconds);
+        // Brokers without effective_* fields: echo the value that was set
+        return queueNode.path(setting).asInt(value == null ? 0 : value);
     }
 
     // ---------------------------------------------------------------------------------

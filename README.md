@@ -50,7 +50,7 @@ Producer (API key with publish:order.placed)
 ```
 PENDING ──── consumed ────▶ UNACKED ──── acked ────▶ ACKED
    ▲                            │
-   │                            ├── nack (requeue) or lease expired ──▶ back to PENDING
+   │                            ├── nack (requeue) or lease expired ──▶ back to PENDING (after a backoff, for a nack)
    │                            │
    │                            └── nack (no requeue) or retries exceeded ──▶ DEAD
    │                                                                          │
@@ -209,6 +209,12 @@ A producer's retry after a lost response would otherwise store the message twice
 
 One global timeout had two jobs: how long to wait for a crashed consumer (you want it short) and how long a healthy consumer may take (you want it long). Now each claim gets a lease (`lease_seconds`, per queue, default 600): consume sets `lease_expires_at`, a working consumer renews it with `POST /messages/{id}/heartbeat`, and the scheduler takes back messages whose lease ran out. A crashed consumer stops heartbeating, so with a 15-second lease its message is back within about 20 seconds instead of 10 minutes. A consumer that never heartbeats behaves exactly as before on a queue with the default lease; on a queue with a short lease, it must heartbeat or it will be redelivered while still working.
 
+### Why a nacked message waits before its next attempt
+
+A message usually fails because something it depends on is down: the mail server, a payment API, a database. Sending it straight back means it fails again at once, uses up all its attempts in a second, and lands in the DLQ before the dependency had any chance to recover. So a nack with requeue sets `available_at`: 1s after the first failure, then 2s, 4s, up to 60s, each with random jitter (between half and the full wait), so the messages that failed together during an outage don't all return at the same moment. Consume skips a message until its time comes; it keeps its place in the queue, so it is first in line when its wait ends. A release job clears `available_at` when the wait is over and wakes a WebSocket consumer. A lease that runs out is redelivered without backoff: it has already waited a whole lease, and the usual cause is a consumer that died, not a bad message.
+
+The number of attempts is per queue too (`max_retries`, default 3): a payment queue may want 1 attempt and a manual look at the DLQ, an email queue 10.
+
 ### Why WebSocket is used only for notification, not for claiming
 
 Marking a message `UNACKED` at push time looks simpler, but if the consumer crashes between receiving the push and starting work, the message sits in `UNACKED` with nobody holding it until the redelivery timeout. It would also duplicate the claim logic in a second code path.
@@ -292,7 +298,7 @@ All REST endpoints are versioned under `/api/v1`. Programs send `Authorization: 
 | `POST` | `/api/v1/messages/{id}/heartbeat` | | the consumer holding it | "Still working": renews the lease for the queue's full length; returns `lease_seconds`. 409 once the message is no longer yours |
 | `POST` | `/api/v1/topics` | `{ "name": "order.placed" }` | `admin` | Create a topic |
 | `POST` | `/api/v1/queues` | `{ "name": "email-queue", "topic_name": "order.placed" }` | `admin` | Create a queue bound to a topic |
-| `PATCH` | `/api/v1/queues/{queue}` | `{ "lease_seconds": 15 }` (`null` resets) | `admin` | Lease length for this queue, 5 to 43200 seconds. The field is required |
+| `PATCH` | `/api/v1/queues/{queue}` | `{ "lease_seconds": 15, "max_retries": 5 }` (`null` resets one) | `admin` | Per-queue settings: lease length (5 to 43200 seconds) and failed attempts before the DLQ (1 to 100). Only the fields sent change; unknown fields are a `400` |
 | `GET` | `/api/v1/topics`, `/api/v1/queues` | | `view` | List topics / queues |
 | `GET` | `/api/v1/queues/{queue}/messages` | | `view` | Messages in a queue |
 | `GET` | `/api/v1/dashboard/overview`, `/queues`, `/dlq` | | `view` | Counts by status, per queue, and dead messages |
@@ -412,6 +418,8 @@ The backend reads its settings from environment variables; nothing secret goes i
 | `MINIQUEUE_DASHBOARD_URL` | `http://localhost:5173` (default) | Where sign-in returns to |
 | `GITHUB_CALLBACK_URL` | `http://localhost:8080/api/v1/auth/github/callback` (default) | Must match the OAuth app |
 | `CORS_ALLOWED_ORIGINS` | `http://localhost:5173` (default) | Origins allowed to call the API and open WebSockets |
+| `MINIQUEUE_LEASE_DEFAULTSECONDS` | `600` (default) | Lease for queues without their own `lease_seconds` |
+| `MINIQUEUE_REDELIVERY_BACKOFFINITIAL` / `_BACKOFFMAX` | `1s` / `60s` (default) | Wait after a nack, doubled per failure up to the max; `0s` retries right away |
 
 Create the database (`CREATE DATABASE miniqueue;`); Flyway creates the tables on first start. Then:
 
@@ -486,6 +494,8 @@ cd ui && npm run build      # type-checks and builds the dashboard
 | SDK `MiniQueueClientTest`, `RetryPolicyTest`, `MiniQueueConsumerTest` | HTTP contract, error mapping, retry backoff, the polling consumer, heartbeats and lost leases |
 | Starter `MiniQueueAutoConfigurationTest` | `@MiniQueueListener` discovery, ack/nack, startup failures, instance ids |
 | `IdempotentPublishIntegrationTest` | 10 concurrent retries with one key store exactly one message; a reused key with a different payload is a 409; a failed publish frees its key |
+| `RetryIntegrationTest` | Backoff after a nack (waits, grows, doesn't block later messages), the release job, per-queue `max_retries` on nack and lease expiry, PATCH changes only the fields sent |
+| `DeliveryPolicyTest` | Backoff doubling, cap and jitter range; queue settings override defaults; invalid defaults fail at startup |
 | `LeaseIntegrationTest` | Lease length per queue, expired leases reclaimed (including rows from before leases), heartbeats renew and rescue, a stalled consumer is fenced, the scheduler skips a row a heartbeat holds, wake-ups, PATCH rules |
 
 ### Against a running broker

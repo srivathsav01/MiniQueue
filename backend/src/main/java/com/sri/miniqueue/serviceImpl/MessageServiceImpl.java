@@ -27,7 +27,11 @@ import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
-
+import com.sri.miniqueue.config.DeliveryPolicy;
+import java.time.Duration;
+import java.util.Collections;
+import java.util.Locale;
+import java.util.Map;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
@@ -57,8 +61,7 @@ public class MessageServiceImpl implements MessageService {
 
     private final MessageMapper messageMapper;
 
-    @Value("${miniqueue.redelivery.max-retries}")
-    private int maxRetries;
+
 
     @Value("${miniqueue.limits.max-payload-bytes:262144}")
     private int maxPayloadBytes;
@@ -68,15 +71,11 @@ public class MessageServiceImpl implements MessageService {
     // Printable and header-safe: UUIDs, order ids ("order-42"), "invoice:2026:17"...
     private static final Pattern IDEMPOTENCY_KEY = Pattern.compile("[A-Za-z0-9._:-]{1,200}");
 
-    @Value("${miniqueue.lease.default-seconds:600}")
-    private int defaultLeaseSeconds;
+    private final DeliveryPolicy deliveryPolicy;
 
-    /** Must match the CHECK constraint in V8__leases.sql. Not configurable, so the two can't disagree. */
-    public static final int MAX_LEASE_SECONDS = 43_200;
-
-    private int leaseSecondsFor(Queue queue) {
-        return queue.getLeaseSeconds() != null ? queue.getLeaseSeconds() : defaultLeaseSeconds;
-    }
+    /** The queue settings PATCH /queues/{queue} accepts. */
+    public static final String LEASE_SECONDS = "lease_seconds";
+    public static final String MAX_RETRIES = "max_retries";
 
     /** Wakes one connected consumer. Fires after commit, so the consumer sees the message as PENDING. */
     private void notifyAvailable(Message msg) {
@@ -215,14 +214,15 @@ public class MessageServiceImpl implements MessageService {
         if(queue.isEmpty()){
             throw new ResourceNotFoundException("No Queue found with the name "+ queueName);
         }
-        Optional<Message> message = this.messageRepository.claimNextPending(queue.get().getId(),MessageStatus.PENDING.name());
+        LocalDateTime now = LocalDateTime.now();
+        Optional<Message> message = this.messageRepository.claimNextPending(queue.get().getId(), MessageStatus.PENDING.name(), now);
         if(message.isEmpty()){
             throw new NoMessageAvailableException("No Messages found in the Queue "+queueName);
         }
         Message msg = message.get();
-        LocalDateTime now = LocalDateTime.now();
-        int leaseSeconds = leaseSecondsFor(queue.get());
+        int leaseSeconds = deliveryPolicy.leaseSecondsFor(queue.get());
         msg.setStatus(MessageStatus.UNACKED);
+        msg.setAvailableAt(null); // its backoff, if it had one, is over
         msg.setConsumerId(consumerId);
         msg.setUnackedAt(now);
         msg.setLeaseExpiresAt(now.plusSeconds(leaseSeconds));
@@ -282,7 +282,7 @@ public class MessageServiceImpl implements MessageService {
             msg.setConsumerId(null);
             msg.setUnackedAt(null);
             msg.setLeaseExpiresAt(null);
-            if (retries >= maxRetries) {
+            if (retries >= deliveryPolicy.maxRetriesFor(msg.getQueue())) {
                 msg.setStatus(MessageStatus.DEAD);
                 this.messageRepository.save(msg);
                 eventPublisher.publishEvent(new BrokerActivityEvent(BrokerEventType.DEAD, msg.getQueue().getName(),
@@ -290,14 +290,24 @@ public class MessageServiceImpl implements MessageService {
                 brokerMetrics.incrementDead();
                 return "Message moved to Dead after " + retries + " failed attempts";
             }
-
+            // Wait before the next attempt, longer after every failure, so a message that fails
+            // because something downstream is down doesn't loop straight back into it.
+            Duration backoff = deliveryPolicy.backoffAfter(retries);
             msg.setStatus(MessageStatus.PENDING);
+            if (backoff.isZero()) {
+                msg.setAvailableAt(null);
+                notifyAvailable(msg);
+            } else {
+                // No wake-up now: the release job sends it when the wait is over
+                msg.setAvailableAt(LocalDateTime.now().plus(backoff));
+            }
             this.messageRepository.save(msg);
-            notifyAvailable(msg);
+            String retryIn = String.format(Locale.ROOT, "%.1fs", backoff.toMillis() / 1000.0);
             eventPublisher.publishEvent(new BrokerActivityEvent(BrokerEventType.NACKED, msg.getQueue().getName(),
-                    "Message " + msg.getId() + " nacked by " + consumerId + " (attempt " + retries + ")", LocalDateTime.now()));
+                    "Message " + msg.getId() + " nacked by " + consumerId + " (attempt " + retries + "), retry in " + retryIn,
+                    LocalDateTime.now()));
             brokerMetrics.incrementNacked();
-            return "Message reset to Pending";
+            return "Message reset to Pending, available again in " + retryIn;
         }
         else {
             msg.setStatus(MessageStatus.DEAD);
@@ -329,6 +339,7 @@ public class MessageServiceImpl implements MessageService {
         msg.setConsumerId(null);
         msg.setUnackedAt(null);
         msg.setLeaseExpiresAt(null);
+        msg.setAvailableAt(null);
         // A replay is an operator's decision, usually after fixing the cause: give it a full
         // set of attempts again, like SQS redrive does
         msg.setRetryCount(0);
@@ -350,22 +361,58 @@ public class MessageServiceImpl implements MessageService {
         if (!consumerId.equals(msg.getConsumerId())) {
             throw new ConflictException("Invalid Consumer ID " + consumerId);
         }
-        int leaseSeconds = leaseSecondsFor(msg.getQueue());
+        int leaseSeconds = deliveryPolicy.leaseSecondsFor(msg.getQueue());
         msg.setLeaseExpiresAt(LocalDateTime.now().plusSeconds(leaseSeconds));
         this.messageRepository.save(msg);
         return leaseSeconds;
     }
 
+
     @Override
     @Transactional(rollbackFor = CustomException.class)
-    public Queue updateQueueLease(String rawQueueName, Integer leaseSeconds) throws CustomException {
+    public Queue updateQueueLease(String queueName, Integer leaseSeconds) throws CustomException {
+        return updateQueue(queueName, Collections.singletonMap(LEASE_SECONDS, leaseSeconds));
+    }
+
+    /**
+     * Changes only the settings present in the map; a null value resets that setting to the
+     * broker default. Everything is checked before anything is written, so a request with one
+     * bad value changes nothing.
+     */
+    @Override
+    @Transactional(rollbackFor = CustomException.class)
+    public Queue updateQueue(String rawQueueName, Map<String, Integer> settings) throws CustomException {
         String queueName = Names.normalize(rawQueueName, "Queue");
-        if (leaseSeconds != null && (leaseSeconds < 5 || leaseSeconds > MAX_LEASE_SECONDS)) {
-            throw new CustomException("lease_seconds must be between 5 and " + MAX_LEASE_SECONDS);
+        if (settings.isEmpty()) {
+            throw new CustomException("Send at least one of " + LEASE_SECONDS + ", " + MAX_RETRIES);
+        }
+        for (Map.Entry<String, Integer> setting : settings.entrySet()) {
+            Integer value = setting.getValue();
+            switch (setting.getKey()) {
+                case LEASE_SECONDS -> requireRange(LEASE_SECONDS, value,
+                        DeliveryPolicy.MIN_LEASE_SECONDS, DeliveryPolicy.MAX_LEASE_SECONDS);
+                case MAX_RETRIES -> requireRange(MAX_RETRIES, value,
+                        DeliveryPolicy.MIN_MAX_RETRIES, DeliveryPolicy.MAX_MAX_RETRIES);
+                default -> throw new CustomException("Unknown queue setting '" + setting.getKey()
+                        + "'; use " + LEASE_SECONDS + " or " + MAX_RETRIES);
+            }
         }
         Queue queue = this.queueRepository.findByName(queueName)
                 .orElseThrow(() -> new ResourceNotFoundException("No Queue found with the name " + queueName));
-        queue.setLeaseSeconds(leaseSeconds);
+        if (settings.containsKey(LEASE_SECONDS)) {
+            queue.setLeaseSeconds(settings.get(LEASE_SECONDS));
+        }
+        if (settings.containsKey(MAX_RETRIES)) {
+            // Applies from the next failure on: a message already past the new limit goes to
+            // the DLQ the next time it fails, not retroactively
+            queue.setMaxRetries(settings.get(MAX_RETRIES));
+        }
         return this.queueRepository.save(queue);
+    }
+
+    private static void requireRange(String name, Integer value, int min, int max) {
+        if (value != null && (value < min || value > max)) {
+            throw new CustomException(name + " must be between " + min + " and " + max + ", or null for the default");
+        }
     }
 }

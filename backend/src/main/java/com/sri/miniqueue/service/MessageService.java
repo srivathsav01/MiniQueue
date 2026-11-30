@@ -10,6 +10,7 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 
 public interface MessageService {
@@ -39,6 +40,9 @@ public interface MessageService {
     int heartbeat(UUID messageId, String consumerId) throws CustomException;
 
     Queue updateQueueLease(String queueName, Integer leaseSeconds) throws CustomException;
+
+    /** PATCH semantics: only the keys present change; a null value resets that setting to the default. */
+    Queue updateQueue(String queueName, Map<String, Integer> settings) throws CustomException;
 
     ConsumeResponse consumeMessage(String queueName, String consumerId) throws CustomException;
 

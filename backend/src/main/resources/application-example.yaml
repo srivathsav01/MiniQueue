@@ -6,6 +6,8 @@ miniqueue:
     fixed-delay-ms: 5000
     max-retries: 3
     batch-size: 100
+    backoff-initial: 1s
+    backoff-max: 60s
   lease:
     default-seconds: 600
 spring:

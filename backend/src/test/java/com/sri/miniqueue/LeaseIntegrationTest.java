@@ -122,6 +122,13 @@ class LeaseIntegrationTest {
         messageRepository.save(msg);
     }
 
+    /** Moves a nacked message's backoff into the past, as if the wait were over. */
+    private void endBackoff(UUID id) {
+        Message msg = reload(id);
+        msg.setAvailableAt(LocalDateTime.now().minusSeconds(1));
+        messageRepository.save(msg);
+    }
+
     /** How many "a message is available" wake-ups were published for this message. */
     private long wakeUpsFor(UUID id) {
         return events.stream(NewMessageEvent.class)
@@ -415,8 +422,13 @@ class LeaseIntegrationTest {
 
         messageService.consumeMessage(queue, "worker");
         events.clear();
-        messageService.nackMessage(id, "worker", true);       // retry_count 2
-        assertEquals(1, wakeUpsFor(id), "nack with requeue");
+        messageService.nackMessage(id, "worker", true);       // retry_count 2, now waiting out its backoff
+        assertEquals(0, wakeUpsFor(id), "nack with requeue: nobody is woken while it waits");
+
+        endBackoff(id);
+        events.clear();
+        scheduler.releaseDelayedMessages();
+        assertEquals(1, wakeUpsFor(id), "the end of its backoff");
 
         messageService.consumeMessage(queue, "worker");
         events.clear();

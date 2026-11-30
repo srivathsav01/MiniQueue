@@ -19,8 +19,18 @@ import java.util.UUID;
 @Repository
 public interface MessageRepository extends JpaRepository<Message, UUID> {
 
-    @Query(value = "SELECT m.* FROM message m WHERE m.queue_id = :queue_id AND m.status = :status ORDER BY m.published_at ASC LIMIT 1 FOR UPDATE SKIP LOCKED",nativeQuery = true )
-    Optional<Message> claimNextPending(@Param("queue_id") UUID queue_id, @Param("status") String status);
+    // Skips messages still waiting out their retry backoff. A delayed message keeps its place:
+    // once its time comes it is the oldest again, so a retry is not sent to the back of the queue.
+    @Query(value = "SELECT m.* FROM message m WHERE m.queue_id = :queue_id AND m.status = :status " +
+            "AND (m.available_at IS NULL OR m.available_at <= :now) " +
+            "ORDER BY m.published_at ASC LIMIT 1 FOR UPDATE SKIP LOCKED", nativeQuery = true)
+    Optional<Message> claimNextPending(@Param("queue_id") UUID queue_id, @Param("status") String status,
+                                       @Param("now") LocalDateTime now);
+
+    // PENDING messages whose backoff is over, for the release job to clear and announce.
+    @Query(value = "SELECT m.* FROM message m WHERE m.status = 'PENDING' AND m.available_at <= :now " +
+            "ORDER BY m.available_at ASC LIMIT :limit FOR UPDATE SKIP LOCKED", nativeQuery = true)
+    List<Message> claimDueDelayedMessages(@Param("now") LocalDateTime now, @Param("limit") int limit);
 
     @Query("SELECT m.queue.id as queueId, m.status as status, COUNT(m) as count " +
             "FROM Message m GROUP BY m.queue.id, m.status")

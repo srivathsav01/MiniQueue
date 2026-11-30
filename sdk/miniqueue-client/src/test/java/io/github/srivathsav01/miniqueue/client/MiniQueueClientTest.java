@@ -388,4 +388,19 @@ class MiniQueueClientTest {
         assertTrue(body.has("lease_seconds") && body.get("lease_seconds").isNull(),
                 "a missing field is a 400 on the broker; reset needs an explicit null");
     }
+
+    @Test
+    void updateQueueMaxRetriesSendsOnlyThatSetting() throws IOException {
+        replyBody = """
+                {"status":200,"response_body":{"name":"payments","max_retries":1,"effective_max_retries":1,
+                  "lease_seconds":null,"effective_lease_seconds":600}}
+                """;
+
+        assertEquals(1, client.updateQueueMaxRetries("payments", 1));
+        assertEquals("PATCH", sentMethod);
+        assertEquals("/api/v1/queues/payments", sentPath);
+        JsonNode body = json.readTree(sentBody);
+        assertEquals(1, body.get("max_retries").asInt());
+        assertFalse(body.has("lease_seconds"), "other settings are left alone");
+    }
 }
