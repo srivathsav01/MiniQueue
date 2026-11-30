@@ -144,6 +144,26 @@ public class MiniQueueProperties {
         /** Start listeners automatically when the application starts. */
         private boolean autoStartup = true;
 
+        /**
+         * Give a message up after its handler has run this long: stop renewing its lease and
+         * interrupt the handler, so a stuck handler cannot hold a message forever. Unset: no limit.
+         */
+        private Duration maxProcessingTime;
+
+        private final Heartbeat heartbeat = new Heartbeat();
+
+        public Duration getMaxProcessingTime() {
+            return maxProcessingTime;
+        }
+
+        public void setMaxProcessingTime(Duration maxProcessingTime) {
+            this.maxProcessingTime = maxProcessingTime;
+        }
+
+        public Heartbeat getHeartbeat() {
+            return heartbeat;
+        }
+
         public int getConcurrency() {
             return concurrency;
         }
@@ -182,6 +202,25 @@ public class MiniQueueProperties {
 
         public void setAutoStartup(boolean autoStartup) {
             this.autoStartup = autoStartup;
+        }
+    }
+
+    /** Lease renewal while a listener method runs. */
+    public static class Heartbeat {
+
+        /**
+         * Renew each message's lease every third of its length while the listener runs. Turn
+         * off only if every listener finishes well within its queue's lease: otherwise a slow
+         * message is redelivered while the first listener is still working on it.
+         */
+        private boolean enabled = true;
+
+        public boolean isEnabled() {
+            return enabled;
+        }
+
+        public void setEnabled(boolean enabled) {
+            this.enabled = enabled;
         }
     }
 }

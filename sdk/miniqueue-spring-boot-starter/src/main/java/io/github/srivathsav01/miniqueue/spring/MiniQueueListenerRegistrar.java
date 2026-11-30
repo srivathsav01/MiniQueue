@@ -129,13 +129,16 @@ public class MiniQueueListenerRegistrar implements BeanPostProcessor, SmartLifec
         String queue = environment.resolveRequiredPlaceholders(annotation.queue());
         int concurrency = annotation.concurrency() > 0 ? annotation.concurrency() : defaults.getConcurrency();
 
-        MiniQueueConsumer consumer = MiniQueueConsumer
+        MiniQueueConsumer.Builder builder = MiniQueueConsumer
                 .builder(client, queue, handlerFor(endpoint))
                 .concurrency(concurrency)
                 .pollInterval(defaults.getMinPollInterval(), defaults.getMaxPollInterval())
                 .shutdownTimeout(defaults.getShutdownTimeout())
-                .build()
-                .start();
+                .heartbeat(defaults.getHeartbeat().isEnabled());
+        if (defaults.getMaxProcessingTime() != null) {
+            builder.maxProcessingTime(defaults.getMaxProcessingTime());
+        }
+        MiniQueueConsumer consumer = builder.build().start();
 
         log.info("@MiniQueueListener " + endpoint.beanName() + "." + endpoint.method().getName()
                 + " consuming queue '" + queue + "' with " + concurrency + " worker(s)");

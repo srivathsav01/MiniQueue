@@ -483,7 +483,7 @@ cd ui && npm run build      # type-checks and builds the dashboard
 | `TopicQueueIntegrityTest` | Concurrent creates make exactly one topic; names are validated; the payload limit counts bytes |
 | `SecurityIntegrationTest` | Through the real filter chain: 401 vs 403, scopes and wildcards, identity from the key, rotation and revocation |
 | `DashboardAuthIntegrationTest` | GitHub sign-in with GitHub mocked: state check, admin vs viewer, single-use codes and tickets, sign-out, metrics scope |
-| SDK `MiniQueueClientTest`, `RetryPolicyTest`, `MiniQueueConsumerTest` | HTTP contract, error mapping, retry backoff, the polling consumer |
+| SDK `MiniQueueClientTest`, `RetryPolicyTest`, `MiniQueueConsumerTest` | HTTP contract, error mapping, retry backoff, the polling consumer, heartbeats and lost leases |
 | Starter `MiniQueueAutoConfigurationTest` | `@MiniQueueListener` discovery, ack/nack, startup failures, instance ids |
 | `IdempotentPublishIntegrationTest` | 10 concurrent retries with one key store exactly one message; a reused key with a different payload is a 409; a failed publish frees its key |
 | `LeaseIntegrationTest` | Lease length per queue, expired leases reclaimed (including rows from before leases), heartbeats renew and rescue, a stalled consumer is fenced, the scheduler skips a row a heartbeat holds, wake-ups, PATCH rules |

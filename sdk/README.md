@@ -54,8 +54,8 @@ The response contains `api_key`. It is shown only this once, so store it in your
 | Scope | Allows |
 |---|---|
 | `publish:<topic>` | Publishing to that topic (`publish:*` for any topic) |
-| `consume:<queue>` | Consuming, acking and nacking on that queue (`consume:*` for any queue) |
-| `admin` | Everything, including managing clients |
+| `consume:<queue>` | Consuming, acking, nacking and heartbeating on that queue (`consume:*` for any queue) |
+| `admin` | Everything, including managing clients and setting queue leases |
 
 ## Spring Boot
 
@@ -118,6 +118,8 @@ If `miniqueue.client.api-key` is missing, the application fails at startup with 
 | `miniqueue.client.consumer.max-poll-interval` | `5s` | Poll interval ceiling while the queue is empty |
 | `miniqueue.client.consumer.shutdown-timeout` | `30s` | How long shutdown waits for in-flight messages |
 | `miniqueue.client.consumer.auto-startup` | `true` | Start listeners with the application |
+| `miniqueue.client.consumer.heartbeat.enabled` | `true` | Renew each message's lease while its listener runs (see [Leases and heartbeats](#leases-and-heartbeats)) |
+| `miniqueue.client.consumer.max-processing-time` | none | Give a message up after its listener has run this long, e.g. `15m` |
 
 ## Plain Java
 
@@ -133,6 +135,8 @@ client.consume("email-queue").ifPresent(message -> {
     sendEmail(message.payload());
     client.ack(message.id());
 });
+// If that can take longer than message.leaseSeconds(), call client.heartbeat(message.id())
+// every third of the lease, or use MiniQueueConsumer, which does it for you.
 
 // Or a managed polling loop:
 MiniQueueConsumer consumer = MiniQueueConsumer
@@ -146,6 +150,31 @@ consumer.close();
 ```
 
 Create one `MiniQueueClient` per broker and share it: it is thread-safe and holds a pooled HTTP connection.
+
+## Leases and heartbeats
+
+A consumed message is yours for a lease: `message.leaseSeconds()`, set per queue (default 600 seconds). Before the lease runs out you must ack, nack or send a heartbeat, or the broker gives the message to another consumer.
+
+`MiniQueueConsumer` and `@MiniQueueListener` send heartbeats for you while your handler runs, every third of the lease (at least once a second), so a handler can take as long as it needs. If the process dies, the heartbeats stop and the message comes back after one lease. A short lease therefore means fast recovery from crashes, with no limit on how long healthy work may take.
+
+What the consumer does when a heartbeat fails:
+
+| Heartbeat result | What happens |
+|---|---|
+| `409` or `404`: the message is no longer yours (the lease ran out and it was redelivered) | The handler's thread is **interrupted**, and the message is neither acked nor nacked: another consumer owns it now |
+| `5xx`, timeout, connection failure | Logged; tried again on the next tick. Two ticks can fail before the lease runs out |
+
+The interrupt only helps if your handler can be interrupted: blocking calls such as `Thread.sleep`, `BlockingQueue.take` and most I/O stop with an exception, but a CPU-bound loop has to check `Thread.currentThread().isInterrupted()` itself. Either way, its result is not acked.
+
+Heartbeats keep a message alive as long as the process is alive, so a handler stuck forever (a deadlock, a call with no timeout) would hold its message forever. Set `maxProcessingTime(Duration)` (`miniqueue.client.consumer.max-processing-time`) to give such a message up: the heartbeats stop, the handler is interrupted, and the broker redelivers the message after its lease.
+
+Turn heartbeats off (`.heartbeat(false)` or `miniqueue.client.consumer.heartbeat.enabled=false`) only if every handler finishes well within its queue's lease.
+
+An admin sets a queue's lease, from 5 to 43200 seconds, or `null` for the broker default:
+
+```java
+int lease = adminClient.updateQueueLease("email-queue", 30);
+```
 
 ## Identity and instances
 
@@ -163,7 +192,7 @@ Every failure is an unchecked `MiniQueueException` subclass that mirrors the bro
 | `MiniQueueException.Unauthorized` | 401 | no | The key is missing, wrong or revoked: check configuration, or ask for a new key |
 | `MiniQueueException.Forbidden` | 403 | no | The key lacks the scope: ask the admin to grant it |
 | `MiniQueueException.NotFound` | 404 | no | The topic, queue or message does not exist |
-| `MiniQueueException.Conflict` | 409 | no | The message is no longer held by you (already acked, or redelivered after the ack timeout) |
+| `MiniQueueException.Conflict` | 409 | no | The message is no longer held by you (already acked, or its lease ran out and it was redelivered) |
 | `MiniQueueException.PayloadTooLarge` | 413 | no | Send a smaller payload (broker default limit: 256 KB) |
 | `MiniQueueException.ServerError` | 5xx | yes | Retried automatically with backoff |
 | `MiniQueueException.ConnectionFailed` | none | yes | Retried automatically with backoff |
@@ -174,7 +203,7 @@ An empty queue is not an error: `consume` returns `Optional.empty()` (HTTP 204).
 
 ## Delivery semantics
 
-Delivery is **at-least-once**. A message can occasionally be processed twice, for example if an ack is lost or a handler runs longer than the broker's ack timeout. Write handlers to be idempotent: processing the same message twice should have the same effect as processing it once.
+Delivery is **at-least-once**. A message can occasionally be processed twice, for example if an ack is lost, or heartbeats could not reach the broker for a whole lease and the message was redelivered while the first handler was still working. Write handlers to be idempotent: processing the same message twice should have the same effect as processing it once.
 
 ## Building from source
 
@@ -184,4 +213,4 @@ cd sdk
 ./mvnw install   # also installs both JARs into ~/.m2 for local use
 ```
 
-The live checks (`LiveBrokerCheck`, `LiveConsumerCheck`, `LiveStarterCheck`) run against a real broker and need `MINIQUEUE_ADMIN_KEY` set to its admin key. See the main README.
+The live checks (`LiveBrokerCheck`, `LiveConsumerCheck`, `LiveLeaseCheck`, `LiveStarterCheck`) run against a real broker and need `MINIQUEUE_ADMIN_KEY` set to its admin key. See the main README.

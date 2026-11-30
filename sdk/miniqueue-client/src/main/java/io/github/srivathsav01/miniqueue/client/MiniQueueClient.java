@@ -123,8 +123,9 @@ public final class MiniQueueClient {
      *
      * The broker records the claim under this client's identity (the name its API key
      * was registered with, plus the instance id if one is set). The message must be acked
-     * or nacked by the same client and instance, otherwise the broker redelivers it after
-     * its ack timeout.
+     * or nacked by the same client and instance before its lease runs out (see
+     * {@link ReceivedMessage#leaseSeconds()} and {@link #heartbeat(UUID)}), otherwise the
+     * broker redelivers it.
      *
      * @throws MiniQueueException.NotFound  if the queue does not exist
      * @throws MiniQueueException.Forbidden if this key has no consume scope for the queue
@@ -145,8 +146,8 @@ public final class MiniQueueClient {
      * it again.
      *
      * @throws MiniQueueException.Conflict if the message is no longer UNACKED, or now
-     *                                     belongs to another consumer (it was redelivered
-     *                                     after the ack timeout)
+     *                                     belongs to another consumer (its lease ran out
+     *                                     and it was redelivered)
      * @throws MiniQueueException.NotFound if no message has this id
      */
     public void ack(UUID messageId) {
@@ -172,6 +173,77 @@ public final class MiniQueueClient {
         send(post(API + "/messages/" + messageId + "/nack", body));
     }
 
+    /**
+     * Tells the broker you are still working on the message: renews its lease for the
+     * queue's full lease length, counted from now. {@link MiniQueueConsumer} does this for
+     * you; call it yourself only when you consume by hand and processing can take longer
+     * than {@link ReceivedMessage#leaseSeconds()}.
+     *
+     * @return the lease length in seconds, so you know when the next heartbeat is due
+     * @throws MiniQueueException.Conflict if the message is no longer yours: it was acked,
+     *                                     or the lease ran out and it was redelivered. Stop
+     *                                     working on it; your ack would be rejected too
+     * @throws MiniQueueException.NotFound if no message has this id
+     */
+    public int heartbeat(UUID messageId) {
+        Objects.requireNonNull(messageId, "messageId");
+        return toLeaseSeconds(send(heartbeatRequest(messageId, requestTimeout)));
+    }
+
+    /**
+     * One heartbeat attempt with its own timeout and no retries, for the consumer's
+     * heartbeat timer: its next tick is the retry, and a heartbeat that waits through
+     * retries and long timeouts could arrive after the lease has already run out.
+     */
+    int heartbeatOnce(UUID messageId, Duration timeout) {
+        return toLeaseSeconds(sendOnce(heartbeatRequest(messageId, timeout)));
+    }
+
+    private HttpRequest heartbeatRequest(UUID messageId, Duration timeout) {
+        return newRequest(API + "/messages/" + messageId + "/heartbeat")
+                .timeout(timeout)
+                .POST(HttpRequest.BodyPublishers.noBody())
+                .build();
+    }
+
+    private int toLeaseSeconds(HttpResponse<String> response) {
+        JsonNode lease = readTree(response).path("response_body").path("lease_seconds");
+        if (!lease.isInt()) {
+            throw new MiniQueueException("Unexpected heartbeat response from MiniQueue: " + response.body(),
+                    response.statusCode(), null);
+        }
+        return lease.intValue();
+    }
+
+    /**
+     * Sets how long a consumer may hold a message from this queue without a heartbeat.
+     * Needs an {@code admin} key. Short leases (15 to 60 seconds) bring a crashed
+     * consumer's messages back quickly, but every consumer must then heartbeat.
+     *
+     * @param leaseSeconds 5 to 43200, or {@code null} to go back to the broker's default
+     * @return the lease consumers of this queue now get, in seconds
+     * @throws MiniQueueException.BadRequest if the value is out of range
+     * @throws MiniQueueException.Forbidden  if this key is not an admin key
+     * @throws MiniQueueException.NotFound   if the queue does not exist
+     */
+    public int updateQueueLease(String queue, Integer leaseSeconds) {
+        requireText(queue, "queue");
+
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("lease_seconds", leaseSeconds); // an explicit null resets, so the key is always sent
+        HttpRequest request = newRequest(API + "/queues/" + pathSegment(queue))
+                .header("Content-Type", "application/json")
+                .method("PATCH", HttpRequest.BodyPublishers.ofString(toJson(body), StandardCharsets.UTF_8))
+                .build();
+        JsonNode queueNode = readTree(send(request)).path("response_body");
+        JsonNode effective = queueNode.path("effective_lease_seconds");
+        if (effective.isInt()) {
+            return effective.intValue();
+        }
+        // Brokers without effective_lease_seconds: echo the value that was set
+        return queueNode.path("lease_seconds").asInt(leaseSeconds == null ? 0 : leaseSeconds);
+    }
+
     // ---------------------------------------------------------------------------------
     // HTTP plumbing
     // ---------------------------------------------------------------------------------
@@ -181,16 +253,18 @@ public final class MiniQueueClient {
     }
 
     private HttpRequest.Builder jsonPost(String path, Map<String, Object> body) {
-        String jsonBody;
-        try {
-            jsonBody = json.writeValueAsString(body);
-        } catch (JsonProcessingException e) {
-            // Only strings, booleans and UUID strings go in here, so this cannot really happen.
-            throw new IllegalStateException("Could not serialise request body", e);
-        }
         return newRequest(path)
                 .header("Content-Type", "application/json")
-                .POST(HttpRequest.BodyPublishers.ofString(jsonBody, StandardCharsets.UTF_8));
+                .POST(HttpRequest.BodyPublishers.ofString(toJson(body), StandardCharsets.UTF_8));
+    }
+
+    private String toJson(Map<String, Object> body) {
+        try {
+            return json.writeValueAsString(body);
+        } catch (JsonProcessingException e) {
+            // Only strings, numbers, booleans and nulls go in here, so this cannot really happen.
+            throw new IllegalStateException("Could not serialise request body", e);
+        }
     }
 
     private HttpRequest postWithoutBody(String path) {
@@ -289,11 +363,13 @@ public final class MiniQueueClient {
     private ReceivedMessage toReceivedMessage(JsonNode node) {
         try {
             String publishedAt = node.path("published_at").asText(null);
+            JsonNode lease = node.path("lease_seconds");
             return new ReceivedMessage(
                     UUID.fromString(node.path("message_id").asText()),
                     node.path("queue_name").asText(null),
                     node.path("payload").asText(null),
-                    publishedAt == null ? null : LocalDateTime.parse(publishedAt));
+                    publishedAt == null ? null : LocalDateTime.parse(publishedAt),
+                    lease.isInt() ? lease.intValue() : null); // absent on brokers that predate leases
         } catch (RuntimeException e) {
             throw new MiniQueueException("Unexpected consume response from MiniQueue: " + node, 200, e);
         }

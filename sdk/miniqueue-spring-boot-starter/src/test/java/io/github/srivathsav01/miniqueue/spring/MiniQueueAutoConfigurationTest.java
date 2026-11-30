@@ -170,6 +170,28 @@ class MiniQueueAutoConfigurationTest {
                 });
     }
 
+    @Test
+    void aSlowListenerKeepsItsMessageWithHeartbeats() {
+        broker.enqueue("slow");
+
+        runner.withUserConfiguration(SlowListener.class).run(context -> {
+            waitUntil(() -> broker.acked.size() == 1);
+            assertThat(broker.heartbeats).isNotEmpty().allMatch(broker.acked.get(0)::equals);
+        });
+    }
+
+    @Test
+    void heartbeatsCanBeTurnedOffWithAProperty() {
+        broker.enqueue("slow");
+
+        runner.withPropertyValues("miniqueue.client.consumer.heartbeat.enabled=false")
+                .withUserConfiguration(SlowListener.class)
+                .run(context -> {
+                    waitUntil(() -> broker.acked.size() == 1);
+                    assertThat(broker.heartbeats).isEmpty();
+                });
+    }
+
     // ---------------------------------------------------------------------------------
     // Listener beans used by the tests
     // ---------------------------------------------------------------------------------
@@ -205,6 +227,13 @@ class MiniQueueAutoConfigurationTest {
         }
     }
 
+    static class SlowListener {
+        @MiniQueueListener(queue = "orders-queue")
+        public void onOrder(String payload) throws InterruptedException {
+            Thread.sleep(1_500); // past the first heartbeat, due after 1s
+        }
+    }
+
     private static void waitUntil(BooleanSupplier condition) {
         long deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
         while (System.nanoTime() < deadline) {
@@ -229,6 +258,7 @@ class MiniQueueAutoConfigurationTest {
 
         final List<UUID> acked = new CopyOnWriteArrayList<>();
         final List<UUID> nacked = new CopyOnWriteArrayList<>();
+        final List<UUID> heartbeats = new CopyOnWriteArrayList<>();
         final List<String> queuesPolled = new CopyOnWriteArrayList<>();
         final List<String> authorizationsSeen = new CopyOnWriteArrayList<>();
         final List<String> instancesPolled = new CopyOnWriteArrayList<>();
@@ -269,13 +299,19 @@ class MiniQueueAutoConfigurationTest {
                                 "message_id", UUID.randomUUID().toString(),
                                 "queue_name", "orders-queue",
                                 "payload", payload,
-                                "published_at", "2026-10-19T10:00:00"))));
+                                "published_at", "2026-10-19T10:00:00",
+                                "lease_seconds", 3)))); // a heartbeat every second
             });
             server.createContext("/api/v1/messages/", exchange -> {
                 String path = exchange.getRequestURI().getPath();
                 // "/api/v1/messages/{id}/ack" -> {id}
                 String[] parts = path.split("/");
                 UUID id = UUID.fromString(parts[parts.length - 2]);
+                if (path.endsWith("/heartbeat")) {
+                    heartbeats.add(id);
+                    reply(exchange, "{\"status\":200,\"response_body\":{\"lease_seconds\":3}}");
+                    return;
+                }
                 if (path.endsWith("/ack")) {
                     acked.add(id);
                 } else if (path.endsWith("/nack")) {

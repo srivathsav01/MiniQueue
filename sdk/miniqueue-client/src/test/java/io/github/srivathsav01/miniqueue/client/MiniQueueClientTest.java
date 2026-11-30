@@ -98,6 +98,7 @@ class MiniQueueClientTest {
         assertEquals("email-queue", message.get().queueName());
         assertEquals("{\"orderId\":42}", message.get().payload());
         assertEquals(LocalDateTime.of(2026, 10, 16, 12, 30, 45, 123_456_000), message.get().publishedAt());
+        assertNull(message.get().leaseSeconds(), "this reply has no lease, like a broker from before leases");
 
         assertEquals("POST", sentMethod);
         assertEquals("/api/v1/queues/email-queue/consume", sentPath);
@@ -328,5 +329,63 @@ class MiniQueueClientTest {
         } finally {
             flaky.stop(0);
         }
+    }
+
+    // ---------- leases ----------
+
+    @Test
+    void consumeReadsTheLease() {
+        replyBody = """
+                {"status":200,"response_body":{
+                  "message_id":"%s","queue_name":"email-queue","payload":"x",
+                  "published_at":"2026-10-16T12:30:45","lease_seconds":15}}
+                """.formatted(UUID.randomUUID());
+
+        assertEquals(15, client.consume("email-queue").orElseThrow().leaseSeconds());
+    }
+
+    @Test
+    void heartbeatRenewsTheLeaseOfThatMessage() {
+        UUID id = UUID.randomUUID();
+        replyBody = "{\"status\":200,\"response_body\":{\"lease_seconds\":15}}";
+
+        assertEquals(15, client.heartbeat(id));
+        assertEquals("POST", sentMethod);
+        assertEquals("/api/v1/messages/" + id + "/heartbeat", sentPath);
+        assertEquals("Bearer " + API_KEY, sentAuthorization);
+    }
+
+    @Test
+    void aHeartbeatOnAMessageThatIsNoLongerOursIsAConflict() {
+        replyStatus = 409;
+        replyBody = "{\"status\":409,\"message\":\"The message is not in unacked state\"}";
+
+        MiniQueueException.Conflict e = assertThrows(MiniQueueException.Conflict.class,
+                () -> client.heartbeat(UUID.randomUUID()));
+        assertTrue(e.getMessage().contains("not in unacked state"));
+    }
+
+    @Test
+    void updateQueueLeaseSendsAPatchAndReturnsTheEffectiveLease() throws IOException {
+        replyBody = """
+                {"status":200,"response_body":{"name":"email-queue","lease_seconds":15,"effective_lease_seconds":15}}
+                """;
+
+        assertEquals(15, client.updateQueueLease("email-queue", 15));
+        assertEquals("PATCH", sentMethod);
+        assertEquals("/api/v1/queues/email-queue", sentPath);
+        assertEquals(15, json.readTree(sentBody).get("lease_seconds").asInt());
+    }
+
+    @Test
+    void updateQueueLeaseWithNullSendsAnExplicitNullToReset() throws IOException {
+        replyBody = """
+                {"status":200,"response_body":{"name":"email-queue","lease_seconds":null,"effective_lease_seconds":600}}
+                """;
+
+        assertEquals(600, client.updateQueueLease("email-queue", null));
+        JsonNode body = json.readTree(sentBody);
+        assertTrue(body.has("lease_seconds") && body.get("lease_seconds").isNull(),
+                "a missing field is a 400 on the broker; reset needs an explicit null");
     }
 }
