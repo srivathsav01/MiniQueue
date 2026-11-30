@@ -17,6 +17,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.test.web.servlet.MockMvc;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
@@ -311,30 +312,25 @@ class LeaseIntegrationTest {
 
     // ---------- rows claimed before leases existed (rolling deploy) ----------
 
+    // ---------- V9: a lease exists exactly while the message is UNACKED ----------
+
     @Test
-    void anUnackedMessageWithoutALeaseFallsBackToTheDefaultTimeout() {
-        UUID id = publishAndConsume("old-instance").getMessageId();
+    void theDatabaseRejectsAnUnackedMessageWithoutALease() {
+        UUID id = publishAndConsume("worker").getMessageId();
         Message msg = reload(id);
-        msg.setLeaseExpiresAt(null); // what pre-lease code writes
-        msg.setUnackedAt(LocalDateTime.now().minusMinutes(11));
-        messageRepository.save(msg);
+        msg.setLeaseExpiresAt(null); // what pre-lease code used to write
 
-        scheduler.redeliverExpiredLeases();
-
-        assertEquals(MessageStatus.PENDING, reload(id).getStatus());
+        assertThrows(DataIntegrityViolationException.class, () -> messageRepository.saveAndFlush(msg));
     }
 
     @Test
-    void anUnackedMessageWithoutALeaseIsKeptWithinTheDefaultTimeout() {
-        UUID id = publishAndConsume("old-instance").getMessageId();
+    void theDatabaseRejectsAnAckedMessageThatKeepsItsLease() {
+        UUID id = publishAndConsume("worker").getMessageId();
+        messageService.ackMessage(id, "worker");
         Message msg = reload(id);
-        msg.setLeaseExpiresAt(null);
-        msg.setUnackedAt(LocalDateTime.now().minusMinutes(9));
-        messageRepository.save(msg);
+        msg.setLeaseExpiresAt(LocalDateTime.now().plusMinutes(5)); // what 7a49a86's ack left behind
 
-        scheduler.redeliverExpiredLeases();
-
-        assertEquals(MessageStatus.UNACKED, reload(id).getStatus());
+        assertThrows(DataIntegrityViolationException.class, () -> messageRepository.saveAndFlush(msg));
     }
 
     // ---------- leaving UNACKED always drops the lease ----------

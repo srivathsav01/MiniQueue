@@ -39,8 +39,8 @@ public interface MessageRepository extends JpaRepository<Message, UUID> {
     @Query("SELECT m FROM Message m WHERE m.id = :id")
     Optional<Message> findByIdForUpdate(@Param("id") UUID id);
 
-    // A NULL lease means the message was claimed by code that predates leases (for example the
-    // old instance during a rolling deploy). Fall back to the old rule: unacked_at + the default.
+    // V9 makes a NULL lease on an UNACKED row impossible. The COALESCE stays as a cheap safety
+    // net, so a row like that, if one ever appeared, would still be redelivered instead of stuck.
     @Query(value = "SELECT m.* FROM message m WHERE m.status = :status " +
             "AND COALESCE(m.lease_expires_at, m.unacked_at + make_interval(secs => :defaultLeaseSeconds)) < :now " +
             "ORDER BY COALESCE(m.lease_expires_at, m.unacked_at) ASC LIMIT :limit FOR UPDATE SKIP LOCKED",
