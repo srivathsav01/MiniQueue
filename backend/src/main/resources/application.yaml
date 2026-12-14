@@ -4,6 +4,9 @@ info:
 
 server:
   port: 8080
+  # On SIGTERM: stop accepting requests, let the ones in progress finish, then exit.
+  # (Spring Boot 3.4+ already defaults to this; stated so nobody has to know that.)
+  shutdown: graceful
 
 app:
   cors:
@@ -40,15 +43,42 @@ miniqueue:
 spring:
   application:
     name: miniqueue
+  lifecycle:
+    # Render sends SIGKILL 30s after SIGTERM by default. Spring's default wait is also 30s,
+    # so a slow request could be killed mid-shutdown; finish well inside Render's window.
+    timeout-per-shutdown-phase: 20s
+  task:
+    scheduling:
+      shutdown:
+        # Let a redelivery or cleanup job that is running finish and commit before the
+        # connection pool closes, instead of failing half-way.
+        await-termination: true
+        await-termination-period: 10s
   datasource:
     url: ${SPRING_DATASOURCE_URL:jdbc:postgresql://localhost:5432/miniqueue}
     username: ${SPRING_DATASOURCE_USERNAME:postgres}
     password: ${SPRING_DATASOURCE_PASSWORD:postgres}
     driver-class-name: org.postgresql.Driver
+    hikari:
+      # Connections are held only for short transactions (open-in-view is off), so 10 is plenty.
+      # During a deploy two instances run, so the database needs 2 x this, plus headroom.
+      maximum-pool-size: ${MINIQUEUE_DB_POOL_SIZE:10}
+      # When every connection is busy, fail after 5s with a 503 instead of hanging for 30s.
+      connection-timeout: 5000
+      # Log a warning, with the stack trace, for any connection held longer than 20s: a leak or a stuck transaction.
+      leak-detection-threshold: 20000
+      data-source-properties:
+        # Server-side limits on every connection, applied by PostgreSQL itself:
+        #   statement_timeout                    no single statement runs longer than 10s
+        #   lock_timeout                         no statement waits more than 5s for a row or table lock
+        #   idle_in_transaction_session_timeout  a transaction left open and idle is ended after 60s,
+        #                                        releasing its locks
+        options: "-c statement_timeout=10s -c lock_timeout=5s -c idle_in_transaction_session_timeout=60s"
   jpa:
     hibernate:
       ddl-auto: validate
-    show-sql: true
+    # Every SQL statement in the log is noise in production. MINIQUEUE_SHOW_SQL=true locally to see them.
+    show-sql: ${MINIQUEUE_SHOW_SQL:false}
     properties:
       hibernate:
         format_sql: true

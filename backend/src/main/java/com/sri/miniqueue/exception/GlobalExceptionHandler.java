@@ -12,6 +12,9 @@ import org.springframework.web.ErrorResponse;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
+import org.springframework.dao.TransientDataAccessException;
+import org.springframework.http.HttpHeaders;
+import org.springframework.transaction.CannotCreateTransactionException;
 
 /**
  * Maps every failure to an HTTP status that tells the client what to do next:
@@ -76,6 +79,18 @@ public class GlobalExceptionHandler {
         return error(HttpStatus.CONFLICT, "The request conflicts with existing data");
     }
 
+    // The database said "not now": a row lock held longer than lock_timeout, a statement past
+    // statement_timeout, or no free connection in the pool. The same request will likely work a
+    // moment later, so 503 with Retry-After, which clients (and the SDK) treat as retryable.
+    @ExceptionHandler({TransientDataAccessException.class, CannotCreateTransactionException.class})
+    public ResponseEntity<Response<String>> handleDatabaseBusy(Exception ex) {
+        log.warn("Database busy, answered 503: {}", ex.getMessage());
+        return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                .header(HttpHeaders.RETRY_AFTER, "1")
+                .body(ResponseBuilder.createErrorResponse(HttpStatus.SERVICE_UNAVAILABLE.value(),
+                        "The database is busy; retry shortly"));
+    }
+    
     @ExceptionHandler(Exception.class)
     public ResponseEntity<Response<String>> handleGenericException(Exception ex) {
         // Spring's own web exceptions (missing query parameter, unknown URL, wrong HTTP

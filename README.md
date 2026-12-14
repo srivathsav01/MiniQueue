@@ -229,6 +229,14 @@ Sending every notification to every connected consumer would make them all race 
 
 `/ws/consume` is for delivery to one queue's consumers; `/ws/monitor` is for observability across the whole broker. Mixing them would make the dashboard subscribe to every queue and send consumers events they don't need. They also need different permissions: `consume:<queue>` versus `view`.
 
+### Why every database connection has timeouts
+
+Without limits, one stuck transaction can stall the broker: it holds a row lock, every ack for that message waits behind it, each waiting request holds a pooled connection, and once the pool is empty every request waits. So each connection is opened with PostgreSQL limits (`statement_timeout` 10s, `lock_timeout` 5s, `idle_in_transaction_session_timeout` 60s), and the pool gives up after 5s instead of 30. Anything that hits a limit fails fast with a `503` and `Retry-After`, which the SDK already retries. Claims are unaffected, because `SKIP LOCKED` never waits for a lock.
+
+Migrations run under the same limits, which is deliberate: a migration that can't get its table lock within 5 seconds fails the deploy, instead of queueing every request behind it while it waits. A migration that legitimately needs longer (an index on a large table) starts with `SET LOCAL statement_timeout = '10min';`, which lasts only for that migration's transaction.
+
+On SIGTERM the broker stops taking new requests, finishes the ones in progress, and lets a running scheduler job commit, all within 20 seconds, inside Render's 30-second window before SIGKILL.
+
 ### Why dashboard aggregations run in the database
 
 Counting messages in Java would mean transferring every row first; a queue with 100,000 messages would move 100,000 rows to produce one number. `GROUP BY ... COUNT()` computes the counts in one scan and returns a handful of integers.
@@ -420,6 +428,8 @@ The backend reads its settings from environment variables; nothing secret goes i
 | `CORS_ALLOWED_ORIGINS` | `http://localhost:5173` (default) | Origins allowed to call the API and open WebSockets |
 | `MINIQUEUE_LEASE_DEFAULTSECONDS` | `600` (default) | Lease for queues without their own `lease_seconds` |
 | `MINIQUEUE_REDELIVERY_BACKOFFINITIAL` / `_BACKOFFMAX` | `1s` / `60s` (default) | Wait after a nack, doubled per failure up to the max; `0s` retries right away |
+| `MINIQUEUE_DB_POOL_SIZE` | `10` (default) | Database connections per instance. A deploy briefly runs two instances, so the database must allow twice this plus headroom (`SHOW max_connections;`) |
+| `MINIQUEUE_SHOW_SQL` | `false` (default) | `true` logs every SQL statement, for local debugging |
 
 Create the database (`CREATE DATABASE miniqueue;`); Flyway creates the tables on first start. Then:
 
@@ -493,10 +503,12 @@ cd ui && npm run build      # type-checks and builds the dashboard
 | `DashboardAuthIntegrationTest` | GitHub sign-in with GitHub mocked: state check, admin vs viewer, single-use codes and tickets, sign-out, metrics scope |
 | SDK `MiniQueueClientTest`, `RetryPolicyTest`, `MiniQueueConsumerTest` | HTTP contract, error mapping, retry backoff, the polling consumer, heartbeats and lost leases |
 | Starter `MiniQueueAutoConfigurationTest` | `@MiniQueueListener` discovery, ack/nack, startup failures, instance ids |
+| `DatabaseLimitsIntegrationTest` | The real timeout settings reach every connection; a request stuck behind a row lock gets a `503` after about 5s, and the same request succeeds once the lock is free |
 | `IdempotentPublishIntegrationTest` | 10 concurrent retries with one key store exactly one message; a reused key with a different payload is a 409; a failed publish frees its key |
 | `RetryIntegrationTest` | Backoff after a nack (waits, grows, doesn't block later messages), the release job, per-queue `max_retries` on nack and lease expiry, PATCH changes only the fields sent |
 | `DeliveryPolicyTest` | Backoff doubling, cap and jitter range; queue settings override defaults; invalid defaults fail at startup |
 | `LeaseIntegrationTest` | Lease length per queue, expired leases reclaimed (including rows from before leases), heartbeats renew and rescue, a stalled consumer is fenced, the scheduler skips a row a heartbeat holds, wake-ups, PATCH rules |
+| `503` | The database is busy: a lock or statement timeout, or no free connection. Sent with `Retry-After: 1` | Yes, with backoff |
 
 ### Against a running broker
 
