@@ -17,7 +17,8 @@ import com.sri.miniqueue.to.MessageStatus;
 import lombok.RequiredArgsConstructor;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
-
+import com.sri.miniqueue.pagination.PageCursor;
+import com.sri.miniqueue.pagination.PageResponse;
 import java.time.LocalDateTime;
 import java.util.*;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -85,18 +86,18 @@ public class DashboardServiceImpl implements DashboardService {
     }
 
     @Override
-    public List<DlqMessageResponse> getDeadLetterMessages() {
-        return messageRepository.findDeadMessages(MessageStatus.DEAD)
-                .stream()
-                .map(msg-> DlqMessageResponse.builder()
-                        .messageId(msg.getId())
-                        .queueName(msg.getQueue().getName())
-                        .payload(msg.getPayload())
-                        .consumerId(msg.getConsumerId())
-                        .retryCount(msg.getRetryCount())
-                        .unackedAt(msg.getUnackedAt())
-                        .build())
-                .collect(Collectors.toList());
+    public PageResponse<DlqMessageResponse> getDeadLetterMessages(String cursor, int limit) {
+        PageCursor after = PageCursor.decode(cursor);
+        int pageSize = PageCursor.checkLimit(limit);
+        List<Message> rows = messageRepository.findDeadPage(after.publishedAt(), after.id(), pageSize + 1);
+        return PageResponse.of(rows, pageSize, msg -> DlqMessageResponse.builder()
+                .messageId(msg.getId())
+                .queueName(msg.getQueue().getName())
+                .payload(msg.getPayload())
+                .consumerId(msg.getConsumerId())
+                .retryCount(msg.getRetryCount())
+                .unackedAt(msg.getUnackedAt())
+                .build());
     }
 
     @Override

@@ -284,7 +284,7 @@ The same look-then-act race existed when creating topics and queues; there, a `U
 - **Open WebSockets outlive sign-out and revocation.** Credentials are checked at the handshake only.
 - **Dashboard roles are decided at sign-in.** Removing someone from `MINIQUEUE_ADMINS` takes effect when their session expires (at most 8 hours).
 - **No strict ordering or partitioning.** Delivery across competing consumers is approximately FIFO.
-- **No retention yet.** Acked and dead messages are never deleted, and the per-queue message listing is not paginated.
+- **No retention yet.** Acked and dead messages are never deleted.
 - **No rate limiting yet**, and the payload size limit is checked after the request body has been read.
 - **Timestamps have no time zone** (`LocalDateTime`); they are correct while the server and database run in UTC, as they do on Render.
 - **Unbenchmarked at scale.** PostgreSQL was chosen for correctness over a purpose-built log; where write throughput or lock contention becomes the bottleneck has not been measured.
@@ -308,9 +308,20 @@ All REST endpoints are versioned under `/api/v1`. Programs send `Authorization: 
 | `POST` | `/api/v1/queues` | `{ "name": "email-queue", "topic_name": "order.placed" }` | `admin` | Create a queue bound to a topic |
 | `PATCH` | `/api/v1/queues/{queue}` | `{ "lease_seconds": 15, "max_retries": 5 }` (`null` resets one) | `admin` | Per-queue settings: lease length (5 to 43200 seconds) and failed attempts before the DLQ (1 to 100). Only the fields sent change; unknown fields are a `400` |
 | `GET` | `/api/v1/topics`, `/api/v1/queues` | | `view` | List topics / queues |
-| `GET` | `/api/v1/queues/{queue}/messages` | | `view` | Messages in a queue |
-| `GET` | `/api/v1/dashboard/overview`, `/queues`, `/dlq` | | `view` | Counts by status, per queue, and dead messages |
+| `GET` | `/api/v1/queues/{queue}/messages?limit=50&cursor=` | | `view` | A queue's messages, newest first, one page at a time (see [Pagination](#pagination)) |
+| `GET` | `/api/v1/dashboard/overview`, `/queues` | | `view` | Counts by status, and per queue |
+| `GET` | `/api/v1/dashboard/dlq?limit=50&cursor=` | | `view` | Dead messages, newest first, one page at a time |
 | `POST` | `/api/v1/dashboard/dlq/{id}/replay` | | `admin` | Move a dead message back to `PENDING` |
+
+### Pagination
+
+The two listings that grow with traffic, a queue's messages and the DLQ, return one page at a time, newest first:
+
+```json
+{ "status": 200, "response_body": { "items": [ ... ], "next_cursor": "MjAyNi0xMi0x..." } }
+```
+
+Pass `next_cursor` back as `?cursor=` for the next page; it is `null` on the last page. `limit` is 1 to 200 (default 50). The cursor marks where the page ended (the last message's publish time and id), not a row number, so messages published while you are paging never shift the pages or show up twice. Treat it as opaque: anything else in `cursor` is a `400`.
 
 The optional `MiniQueue-Instance: <id>` header on consume, ack , nack and heartbeat tells replicas that share one key apart. Topic and queue names are lowercased and must be 1 to 100 characters from `a-z`, `0-9`, `.`, `_` and `-`. Payloads are limited to 256 KB by default (`miniqueue.limits.max-payload-bytes`).
 
@@ -504,6 +515,7 @@ cd ui && npm run build      # type-checks and builds the dashboard
 | SDK `MiniQueueClientTest`, `RetryPolicyTest`, `MiniQueueConsumerTest` | HTTP contract, error mapping, retry backoff, the polling consumer, heartbeats and lost leases |
 | Starter `MiniQueueAutoConfigurationTest` | `@MiniQueueListener` discovery, ack/nack, startup failures, instance ids |
 | `DatabaseLimitsIntegrationTest` | The real timeout settings reach every connection; a request stuck behind a row lock gets a `503` after about 5s, and the same request succeeds once the lock is free |
+| `PaginationIntegrationTest` | Pages cover every message once, newest first; a full last page has no next cursor; messages published mid-read don't shift pages; the DLQ pages the same way; bad limits and cursors are a 400 |
 | `IdempotentPublishIntegrationTest` | 10 concurrent retries with one key store exactly one message; a reused key with a different payload is a 409; a failed publish frees its key |
 | `RetryIntegrationTest` | Backoff after a nack (waits, grows, doesn't block later messages), the release job, per-queue `max_retries` on nack and lease expiry, PATCH changes only the fields sent |
 | `DeliveryPolicyTest` | Backoff doubling, cap and jitter range; queue settings override defaults; invalid defaults fail at startup |

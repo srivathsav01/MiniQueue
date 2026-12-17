@@ -11,7 +11,8 @@ import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.*;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.sri.miniqueue.exception.CustomException;
-
+import com.sri.miniqueue.pagination.PageCursor;
+import com.sri.miniqueue.pagination.PageResponse;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -37,10 +38,14 @@ public class QueueController {
         return ResponseBuilder.createSuccessData(messageService.getAllQueues());
     }
 
-    // GET /api/v1/queues/{queueName}/messages
+    // GET /api/v1/queues/{queueName}/messages?limit=50&cursor=...
+    // Newest first, one page at a time; pass the response's next_cursor back for the next page.
     @GetMapping("/{queueName}" + APIConstants.MESSAGES)
-    public Response<List<MessageResponse>> getMessagesByQueue(@PathVariable String queueName) {
-        return ResponseBuilder.createSuccessData(messageService.getMessagesByQueue(queueName));
+    public Response<PageResponse<MessageResponse>> getMessagesByQueue(
+            @PathVariable String queueName,
+            @RequestParam(required = false) String cursor,
+            @RequestParam(defaultValue = "" + PageCursor.DEFAULT_LIMIT) int limit) {
+        return ResponseBuilder.createSuccessData(messageService.getMessagesByQueue(queueName, cursor, limit));
     }
 
     // POST /api/v1/queues/{queueName}/consume   (no body)

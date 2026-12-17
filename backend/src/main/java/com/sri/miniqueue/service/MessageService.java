@@ -5,6 +5,7 @@ import com.sri.miniqueue.entity.Message;
 import com.sri.miniqueue.entity.Queue;
 import com.sri.miniqueue.entity.Topic;
 import com.sri.miniqueue.exception.CustomException;
+import com.sri.miniqueue.pagination.PageResponse;
 import com.sri.miniqueue.to.MessageStatus;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
@@ -50,7 +51,8 @@ public interface MessageService {
 
     String nackMessage(UUID messageId, String consumerId, boolean requeue) throws CustomException;
 
-    List<MessageResponse> getMessagesByQueue(String queueName) throws CustomException;
+    /** Newest first. cursor: null for the first page, then the previous page's next_cursor. */
+    PageResponse<MessageResponse> getMessagesByQueue(String queueName, String cursor, int limit) throws CustomException;
 
     String replayMessage(UUID messageId);
 }

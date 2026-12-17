@@ -36,14 +36,25 @@ public interface MessageRepository extends JpaRepository<Message, UUID> {
             "FROM Message m GROUP BY m.queue.id, m.status")
     List<MessageStatusCount> countByQueueAndStatus();
 
-    @Query("SELECT m FROM Message m WHERE m.status = :status")
-    List<Message> findDeadMessages(@Param("status") MessageStatus status);
+    // Keyset pagination, newest first: the messages strictly older than the cursor's
+    // (published_at, id). Callers ask for one row more than the page size, to learn whether
+    // another page exists. Served by idx_message_dead_published_id (V11).
+    @Query(value = "SELECT m.* FROM message m WHERE m.status = 'DEAD' " +
+            "AND (m.published_at, m.id) < (:beforePublishedAt, :beforeId) " +
+            "ORDER BY m.published_at DESC, m.id DESC LIMIT :limit", nativeQuery = true)
+    List<Message> findDeadPage(@Param("beforePublishedAt") LocalDateTime beforePublishedAt,
+                               @Param("beforeId") UUID beforeId, @Param("limit") int limit);
 
     @Query("SELECT COUNT(m) FROM Message m WHERE m.queue.name = :queueName AND m.status = :status")
     Long countByQueueNameAndStatus(@Param("queueName") String queueName, @Param("status") MessageStatus status);
 
-    @Query("SELECT m FROM Message m WHERE m.queue.name = :queueName ORDER BY m.publishedAt ASC")
-    List<Message> findByQueueName(@Param("queueName") String queueName);
+    // Same keyset pagination for one queue's messages, any status. Served by idx_message_queue_published_id (V11).
+    @Query(value = "SELECT m.* FROM message m WHERE m.queue_id = :queueId " +
+            "AND (m.published_at, m.id) < (:beforePublishedAt, :beforeId) " +
+            "ORDER BY m.published_at DESC, m.id DESC LIMIT :limit", nativeQuery = true)
+    List<Message> findQueuePage(@Param("queueId") UUID queueId,
+                                @Param("beforePublishedAt") LocalDateTime beforePublishedAt,
+                                @Param("beforeId") UUID beforeId, @Param("limit") int limit);
 
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("SELECT m FROM Message m WHERE m.id = :id")

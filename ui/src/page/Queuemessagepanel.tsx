@@ -4,6 +4,7 @@ import { Badge } from "@/components/ui/badge";
 import { Skeleton } from "@/components/ui/skeleton";
 import type { QueueMessageResponse } from "@/types/dashboard";
 import { getMessagesByQueue } from "@/api/management";
+import { Button } from "@/components/ui/button";
 
 const STATUS_STYLES: Record<string, string> = {
   PENDING:
@@ -134,17 +135,35 @@ function SkeletonCards() {
 
 export default function QueueMessagePanel({ queueName }: { queueName: string }) {
   const [messages, setMessages] = useState<QueueMessageResponse[]>([]);
+  // Where the next page starts; null when every message is loaded
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     setLoading(true);
     setError(null);
     getMessagesByQueue(queueName)
-      .then(setMessages)
+      .then((page) => {
+        setMessages(page.items);
+        setNextCursor(page.next_cursor);
+      })
       .catch((err: Error) => setError(err.message))
       .finally(() => setLoading(false));
   }, [queueName]);
+
+  const loadMore = () => {
+    if (!nextCursor) return;
+    setLoadingMore(true);
+    getMessagesByQueue(queueName, nextCursor)
+      .then((page) => {
+        setMessages((prev) => [...prev, ...page.items]);
+        setNextCursor(page.next_cursor);
+      })
+      .catch((err: Error) => setError(err.message))
+      .finally(() => setLoadingMore(false));
+  };
 
   if (error) {
     return (
@@ -166,12 +185,19 @@ export default function QueueMessagePanel({ queueName }: { queueName: string }) 
       ) : (
         <>
           <p className="text-[10px] text-muted-foreground mb-2">
-            {messages.length} message{messages.length !== 1 ? "s" : ""}
+            {nextCursor ? `Newest ${messages.length} messages` : `${messages.length} message${messages.length !== 1 ? "s" : ""}`}
           </p>
           <div className="flex gap-3 overflow-x-auto pb-2">
             {messages.map((msg) => (
               <MessageCard key={msg.messageId} msg={msg} />
             ))}
+            {nextCursor && (
+              <div className="flex-shrink-0 w-32 flex items-center justify-center">
+                <Button size="sm" variant="outline" onClick={loadMore} disabled={loadingMore}>
+                  {loadingMore ? "Loading..." : "Load more"}
+                </Button>
+              </div>
+            )}
           </div>
         </>
       )}

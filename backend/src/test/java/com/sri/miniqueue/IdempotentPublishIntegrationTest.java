@@ -71,7 +71,7 @@ class IdempotentPublishIntegrationTest {
     }
 
     private int storedMessages() {
-        return messageService.getMessagesByQueue(queue).size();
+        return messageService.getMessagesByQueue(queue, null, 200).items().size(); // far more than any test stores
     }
 
     @Test

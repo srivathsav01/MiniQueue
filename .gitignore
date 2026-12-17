@@ -34,3 +34,7 @@ build/
 .gitignore
 .env
 monitoring/miniqueue-api-key
+
+### Node ###
+node_modules/
+ui/dist/

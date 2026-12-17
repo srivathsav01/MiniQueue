@@ -40,6 +40,8 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
+import com.sri.miniqueue.pagination.PageCursor;
+import com.sri.miniqueue.pagination.PageResponse;
 
 @RequiredArgsConstructor
 @Service
@@ -322,9 +324,15 @@ public class MessageServiceImpl implements MessageService {
     }
 
     @Override
-    public List<MessageResponse> getMessagesByQueue(String queueName) throws CustomException {
-        List<Message> messages = messageRepository.findByQueueName(queueName);
-        return messages.stream().map(messageMapper::toResponse).collect(Collectors.toList());
+    public PageResponse<MessageResponse> getMessagesByQueue(String rawQueueName, String cursor, int limit)
+            throws CustomException {
+        String queueName = Names.normalize(rawQueueName, "Queue");
+        PageCursor after = PageCursor.decode(cursor);
+        int pageSize = PageCursor.checkLimit(limit);
+        Queue queue = queueRepository.findByName(queueName)
+                .orElseThrow(() -> new ResourceNotFoundException("No Queue found with the name " + queueName));
+        List<Message> rows = messageRepository.findQueuePage(queue.getId(), after.publishedAt(), after.id(), pageSize + 1);
+        return PageResponse.of(rows, pageSize, messageMapper::toResponse);
     }
 
     @Override

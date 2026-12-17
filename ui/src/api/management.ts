@@ -1,4 +1,4 @@
-import type { ApiResponse, PublishResult, Queue, QueueMessageResponse, Topic } from "@/types/dashboard";
+import type { ApiResponse, Page, PublishResult, Queue, QueueMessageResponse, Topic } from "@/types/dashboard";
 import apiClient from "./client";
 
 
@@ -27,9 +27,12 @@ function publishMessage(topicName: string, payload: string, idempotencyKey: stri
     ).then((response) => response.data.response_body);
 }
 
-function getMessagesByQueue(queueName: string): Promise<QueueMessageResponse[]> {
+/** Newest first. cursor: omit for the first page, then pass the previous page's next_cursor. */
+function getMessagesByQueue(queueName: string, cursor?: string): Promise<Page<QueueMessageResponse>> {
   return apiClient
-    .get<ApiResponse<QueueMessageResponse[]>>(`/api/v1/queues/${encodeURIComponent(queueName)}/messages`)
+    .get<ApiResponse<Page<QueueMessageResponse>>>(`/api/v1/queues/${encodeURIComponent(queueName)}/messages`, {
+      params: { cursor },
+    })
     .then((response) => response.data.response_body);
 }
 

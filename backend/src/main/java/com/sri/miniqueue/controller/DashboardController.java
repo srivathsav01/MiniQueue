@@ -5,6 +5,8 @@ import com.sri.miniqueue.dto.DlqMessageResponse;
 import com.sri.miniqueue.dto.QueueStatsResponse;
 import com.sri.miniqueue.dto.Response;
 import com.sri.miniqueue.mapper.ResponseBuilder;
+import com.sri.miniqueue.pagination.PageCursor;
+import com.sri.miniqueue.pagination.PageResponse;
 import com.sri.miniqueue.service.DashboardService;
 import com.sri.miniqueue.utils.APIConstants;
 import lombok.Getter;
@@ -33,10 +35,12 @@ public class DashboardController {
         return ResponseBuilder.createSuccessData(dashboardService.getQueueStats());
     }
 
-    // GET /api/v1/dashboard/dlq
+    // GET /api/v1/dashboard/dlq?limit=50&cursor=...   newest first, one page at a time
     @GetMapping("/dlq")
-    public Response<List<DlqMessageResponse>> getDeadMessages(){
-        return ResponseBuilder.createSuccessData(dashboardService.getDeadLetterMessages());
+    public Response<PageResponse<DlqMessageResponse>> getDeadMessages(
+            @RequestParam(required = false) String cursor,
+            @RequestParam(defaultValue = "" + PageCursor.DEFAULT_LIMIT) int limit) {
+        return ResponseBuilder.createSuccessData(dashboardService.getDeadLetterMessages(cursor, limit));
     }
 
     // GET /api/v1/dashboard/dlq/{messageId}/replay

@@ -1,4 +1,4 @@
-import type { ApiResponse, DashboardOverview, DlqMessage, QueueStats } from "../types/dashboard";
+import type { ApiResponse, DashboardOverview, DlqMessage, Page, QueueStats } from "../types/dashboard";
 import apiClient from "./client";
 
 function getOverview(): Promise<DashboardOverview> {
@@ -9,8 +9,11 @@ function getQueueStats(): Promise<QueueStats[]> {
     return apiClient.get<ApiResponse<QueueStats[]>>("/api/v1/dashboard/queues").then((response) => response.data.response_body);
 }
 
-function getDlqMessages(): Promise<DlqMessage[]> {
-    return apiClient.get<ApiResponse<DlqMessage[]>>("/api/v1/dashboard/dlq").then((response) => response.data.response_body);
+/** cursor: omit for the newest page, then pass the previous page's next_cursor. */
+function getDlqMessages(cursor?: string): Promise<Page<DlqMessage>> {
+    return apiClient
+        .get<ApiResponse<Page<DlqMessage>>>("/api/v1/dashboard/dlq", { params: { cursor } })
+        .then((response) => response.data.response_body);
 }
 
 function replayDlqMessage(messageId: string): Promise<String> {

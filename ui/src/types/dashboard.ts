@@ -26,6 +26,12 @@ export interface DlqMessage {
     unackedAt: String;
 }
 
+/** One page of a listing, newest first. Pass next_cursor back to get the next page; null on the last one. */
+export interface Page<T> {
+    items: T[];
+    next_cursor: string | null;
+}
+
 export interface ApiResponse<T> {
     status: number;
     message: string;

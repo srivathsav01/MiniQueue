@@ -62,6 +62,9 @@ function EmptyState() {
 
 export default function DeadLetterQueueStats() {
     const [data, setData] = useState<DlqMessage[] | null>(null);
+    // Where the next page starts; null when everything is loaded
+    const [nextCursor, setNextCursor] = useState<string | null>(null);
+    const [loadingMore, setLoadingMore] = useState(false);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState<string | null>(null);
     const [replayingId, setReplayingId] = useState<string | null>(null);
@@ -89,10 +92,26 @@ export default function DeadLetterQueueStats() {
 
     const fetchDlqMessages = () => {
         setLoading(true);
+        setError(null);
         getDlqMessages()
-            .then(setData)
+            .then((page) => {
+                setData(page.items);
+                setNextCursor(page.next_cursor);
+            })
             .catch((err: Error) => setError(err.message))
             .finally(() => setLoading(false));
+    }
+
+    const loadMore = () => {
+        if (!nextCursor) return;
+        setLoadingMore(true);
+        getDlqMessages(nextCursor)
+            .then((page) => {
+                setData((prev) => [...(prev ?? []), ...page.items]);
+                setNextCursor(page.next_cursor);
+            })
+            .catch((err: Error) => toast.error("Failed to load more dead messages", { description: err.message }))
+            .finally(() => setLoadingMore(false));
     }
 
     useEffect(() => {
@@ -202,6 +221,13 @@ export default function DeadLetterQueueStats() {
                     </TableBody>
                 </Table>
             </div>
+            {!loading && nextCursor && (
+                <div className="mt-3 flex justify-center">
+                    <Button size="sm" variant="outline" onClick={loadMore} disabled={loadingMore}>
+                        {loadingMore ? "Loading..." : "Load more"}
+                    </Button>
+                </div>
+            )}
         </section>
     );
 }
