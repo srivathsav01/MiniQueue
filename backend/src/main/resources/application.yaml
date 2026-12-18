@@ -39,6 +39,12 @@ miniqueue:
   idempotency:
     # How long a publish key is remembered. A retry later than this would store a new copy.
     retention: 24h
+  retention:
+    # Delete messages this long after they were acked / dead-lettered. 0s keeps them forever.
+    acked: ${MINIQUEUE_RETENTION_ACKED:7d}
+    dead: ${MINIQUEUE_RETENTION_DEAD:30d}
+    batch-size: 1000 # rows per DELETE; each batch is its own short transaction
+    fixed-delay-ms: 3600000 # hourly
 
 spring:
   application:

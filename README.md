@@ -229,6 +229,12 @@ Sending every notification to every connected consumer would make them all race 
 
 `/ws/consume` is for delivery to one queue's consumers; `/ws/monitor` is for observability across the whole broker. Mixing them would make the dashboard subscribe to every queue and send consumers events they don't need. They also need different permissions: `consume:<queue>` versus `view`.
 
+### Why acked and dead messages are deleted after a while
+
+A broker that keeps every message forever slows down as its tables grow, and on a hosted database it eventually runs out of space. So an hourly job deletes messages 7 days after they were acked and 30 days after they were dead-lettered (both configurable, `0s` to keep forever). Dead messages get longer because someone usually has to look at them. The clock is `settled_at`, the time the message reached ACKED or DEAD, not when it was published: a message that died today stays its full 30 days even if it was published long ago, and a replay clears it. PENDING and UNACKED messages are never deleted. The job deletes in batches of 1,000, each its own short transaction, so it never holds many locks or runs into the statement timeout, and it skips any row that is locked at that moment (a replay in progress).
+
+The dashboard counts follow: "acked" means acked within the retention window, not ever.
+
 ### Why every database connection has timeouts
 
 Without limits, one stuck transaction can stall the broker: it holds a row lock, every ack for that message waits behind it, each waiting request holds a pooled connection, and once the pool is empty every request waits. So each connection is opened with PostgreSQL limits (`statement_timeout` 10s, `lock_timeout` 5s, `idle_in_transaction_session_timeout` 60s), and the pool gives up after 5s instead of 30. Anything that hits a limit fails fast with a `503` and `Retry-After`, which the SDK already retries. Claims are unaffected, because `SKIP LOCKED` never waits for a lock.
@@ -284,7 +290,6 @@ The same look-then-act race existed when creating topics and queues; there, a `U
 - **Open WebSockets outlive sign-out and revocation.** Credentials are checked at the handshake only.
 - **Dashboard roles are decided at sign-in.** Removing someone from `MINIQUEUE_ADMINS` takes effect when their session expires (at most 8 hours).
 - **No strict ordering or partitioning.** Delivery across competing consumers is approximately FIFO.
-- **No retention yet.** Acked and dead messages are never deleted.
 - **No rate limiting yet**, and the payload size limit is checked after the request body has been read.
 - **Timestamps have no time zone** (`LocalDateTime`); they are correct while the server and database run in UTC, as they do on Render.
 - **Unbenchmarked at scale.** PostgreSQL was chosen for correctness over a purpose-built log; where write throughput or lock contention becomes the bottleneck has not been measured.
@@ -441,6 +446,7 @@ The backend reads its settings from environment variables; nothing secret goes i
 | `MINIQUEUE_REDELIVERY_BACKOFFINITIAL` / `_BACKOFFMAX` | `1s` / `60s` (default) | Wait after a nack, doubled per failure up to the max; `0s` retries right away |
 | `MINIQUEUE_DB_POOL_SIZE` | `10` (default) | Database connections per instance. A deploy briefly runs two instances, so the database must allow twice this plus headroom (`SHOW max_connections;`) |
 | `MINIQUEUE_SHOW_SQL` | `false` (default) | `true` logs every SQL statement, for local debugging |
+| `MINIQUEUE_RETENTION_ACKED` / `_DEAD` | `7d` / `30d` (default) | Delete messages this long after they were acked / dead-lettered; `0s` keeps them forever |
 
 Create the database (`CREATE DATABASE miniqueue;`); Flyway creates the tables on first start. Then:
 
@@ -515,6 +521,7 @@ cd ui && npm run build      # type-checks and builds the dashboard
 | SDK `MiniQueueClientTest`, `RetryPolicyTest`, `MiniQueueConsumerTest` | HTTP contract, error mapping, retry backoff, the polling consumer, heartbeats and lost leases |
 | Starter `MiniQueueAutoConfigurationTest` | `@MiniQueueListener` discovery, ack/nack, startup failures, instance ids |
 | `DatabaseLimitsIntegrationTest` | The real timeout settings reach every connection; a request stuck behind a row lock gets a `503` after about 5s, and the same request succeeds once the lock is free |
+| `RetentionIntegrationTest` | Old acked and dead messages are deleted on their own schedules, recent and in-play ones never; batches until done; ack, dead-lettering and replay set or clear `settled_at`; rows with no settled time are stamped, not deleted; `0s` keeps forever |
 | `PaginationIntegrationTest` | Pages cover every message once, newest first; a full last page has no next cursor; messages published mid-read don't shift pages; the DLQ pages the same way; bad limits and cursors are a 400 |
 | `IdempotentPublishIntegrationTest` | 10 concurrent retries with one key store exactly one message; a reused key with a different payload is a 409; a failed publish frees its key |
 | `RetryIntegrationTest` | Backoff after a nack (waits, grows, doesn't block later messages), the release job, per-queue `max_retries` on nack and lease expiry, PATCH changes only the fields sent |

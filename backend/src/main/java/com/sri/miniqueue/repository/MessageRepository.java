@@ -10,7 +10,8 @@ import org.springframework.data.jpa.repository.Lock;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 import org.springframework.stereotype.Repository;
-
+import org.springframework.data.jpa.repository.Modifying;
+import org.springframework.transaction.annotation.Transactional;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Optional;
@@ -47,6 +48,24 @@ public interface MessageRepository extends JpaRepository<Message, UUID> {
 
     @Query("SELECT COUNT(m) FROM Message m WHERE m.queue.name = :queueName AND m.status = :status")
     Long countByQueueNameAndStatus(@Param("queueName") String queueName, @Param("status") MessageStatus status);
+
+    // Retention: deletes up to :limit messages of one status settled before :cutoff, and returns
+    // how many. One small batch per call (and per transaction), so no single statement runs long
+    // or holds many locks. SKIP LOCKED: a message being replayed right now is left alone.
+    @Modifying
+    @Transactional
+    @Query(value = "DELETE FROM message WHERE id IN (SELECT m.id FROM message m WHERE m.status = :status " +
+            "AND m.settled_at < :cutoff LIMIT :limit FOR UPDATE SKIP LOCKED)", nativeQuery = true)
+    int deleteSettledBefore(@Param("status") String status, @Param("cutoff") LocalDateTime cutoff,
+                            @Param("limit") int limit);
+
+    // Retention: gives a settled_at to messages settled by an instance that predates the column.
+    // Counting from now keeps them for one more full retention period, never less.
+    @Modifying
+    @Transactional
+    @Query(value = "UPDATE message SET settled_at = :now WHERE settled_at IS NULL " +
+            "AND status IN ('ACKED', 'DEAD')", nativeQuery = true)
+    int stampMissingSettledAt(@Param("now") LocalDateTime now);
 
     // Same keyset pagination for one queue's messages, any status. Served by idx_message_queue_published_id (V11).
     @Query(value = "SELECT m.* FROM message m WHERE m.queue_id = :queueId " +

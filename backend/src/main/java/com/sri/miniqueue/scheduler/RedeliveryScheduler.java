@@ -64,6 +64,7 @@ public class RedeliveryScheduler {
             if (retries >= deliveryPolicy.maxRetriesFor(msg.getQueue())) {
                 // consumer_id and unacked_at stay: the DLQ page shows who held it last
                 msg.setStatus(MessageStatus.DEAD);
+                msg.setSettledAt(LocalDateTime.now());
                 deadCount.incrementAndGet();
                 brokerMetrics.incrementDead();
                 eventPublisher.publishEvent(new BrokerActivityEvent(BrokerEventType.DEAD, queueName,

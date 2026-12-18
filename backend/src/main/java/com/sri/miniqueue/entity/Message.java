@@ -44,6 +44,10 @@ public class Message {
     @Column
     private LocalDateTime availableAt;
 
+    /** When the message was acked or dead-lettered; null while it is still in play. Retention deletes by this. */
+    @Column
+    private LocalDateTime settledAt;
+
     @ManyToOne()
     @JoinColumn(name="queue_id", referencedColumnName ="id", nullable = false)
     private Queue queue;

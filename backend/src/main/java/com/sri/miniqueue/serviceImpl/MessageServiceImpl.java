@@ -256,6 +256,7 @@ public class MessageServiceImpl implements MessageService {
         Message msg = message.get();
         msg.setStatus(MessageStatus.ACKED);
         msg.setLeaseExpiresAt(null);
+        msg.setSettledAt(LocalDateTime.now());
         this.messageRepository.save(msg);
         eventPublisher.publishEvent(new BrokerActivityEvent(BrokerEventType.ACKED,msg.getQueue().getName(),"Message "+msg.getId()+" acked by "+ consumerId,LocalDateTime.now()));
         brokerMetrics.incrementAcked();
@@ -286,6 +287,7 @@ public class MessageServiceImpl implements MessageService {
             msg.setLeaseExpiresAt(null);
             if (retries >= deliveryPolicy.maxRetriesFor(msg.getQueue())) {
                 msg.setStatus(MessageStatus.DEAD);
+                msg.setSettledAt(LocalDateTime.now());
                 this.messageRepository.save(msg);
                 eventPublisher.publishEvent(new BrokerActivityEvent(BrokerEventType.DEAD, msg.getQueue().getName(),
                         "Message " + msg.getId() + " dead after " + retries + " failed attempts", LocalDateTime.now()));
@@ -314,6 +316,7 @@ public class MessageServiceImpl implements MessageService {
         else {
             msg.setStatus(MessageStatus.DEAD);
             msg.setLeaseExpiresAt(null);
+            msg.setSettledAt(LocalDateTime.now());
             int current = msg.getRetryCount() != null ? msg.getRetryCount() : 0;
             msg.setRetryCount(current + 1);
             this.messageRepository.save(msg);
