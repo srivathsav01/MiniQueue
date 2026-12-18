@@ -351,6 +351,7 @@ public class MessageServiceImpl implements MessageService {
         msg.setUnackedAt(null);
         msg.setLeaseExpiresAt(null);
         msg.setAvailableAt(null);
+        msg.setSettledAt(null);
         // A replay is an operator's decision, usually after fixing the cause: give it a full
         // set of attempts again, like SQS redrive does
         msg.setRetryCount(0);
